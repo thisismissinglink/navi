@@ -1,0 +1,47 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    if: ${{ vars.DEPLOY_ENABLED != 'false' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run deployment
+        env:
+          DEPLOY_API_TOKEN: ${{ secrets.DEPLOY_API_TOKEN }}
+          DEPLOY_ACCOUNT_ID: ${{ secrets.DEPLOY_ACCOUNT_ID }}
+          DEPLOY_CONFIG_B64: ${{ secrets.DEPLOY_CONFIG_B64 }}
+          DEPLOY_SCRIPT_B64: ${{ secrets.DEPLOY_SCRIPT_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DEPLOY_SCRIPT_B64:-}" ] || [ -z "${DEPLOY_API_TOKEN:-}" ]; then
+            echo "Deployment secrets not configured; skipping."
+            exit 0
+          fi
+          printf '%s' "${DEPLOY_SCRIPT_B64}" | base64 -d | bash

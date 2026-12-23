@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-22
+
+### Added
+
+- **Keep-alive validation before relogin**: validates the currently active session first and touches `last_seen_at` when still accepted, avoiding unnecessary logins (pass `{ "force": true }` on refresh endpoints to force a fresh login).
+- **Web-form fallback & RFC 6238 TOTP**: falls back from UAS to the web sign-in flow on challenge, reuses stored device cookies (`bcookie`/`bscookie`), and automatically solves 2FA checkpoints when an encrypted `totp_secret` is configured on the account (`POST /accounts`, `PATCH /accounts/{id}`).
+- **Interactive challenge state & cooldowns** (`migrations/0003_challenges.sql`): persists encrypted pending challenge state (email/SMS PIN, in-app approval, CAPTCHA detection without bypass) and restriction cooldowns (`cooldown_until`), exposed via `POST /accounts/{id}/challenge` (`{ code?, poll? }`) and `DELETE /accounts/{id}/challenge`, plus `pending_challenges` and `in_cooldown` counters on `GET /status`.
+- **Provider-agnostic CD workflow** (`.github/workflows/deploy.yml`) reading deployment credentials and commands exclusively from repository secrets.
+
 ## [1.0.0] - 2026-12-22
 
 ### Added
@@ -25,4 +34,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Deployment assets**: migration files for session versions and accounts, local deployment configuration, and CI typecheck workflow.
 - **Project documentation and artwork**: README with architecture, API examples, security notes, limitations, and a custom `navi` icon.
 
+[1.1.0]: https://github.com/thisismissinglink/navi/releases/tag/v1.1.0
 [1.0.0]: https://github.com/thisismissinglink/navi/releases/tag/v1.0.0

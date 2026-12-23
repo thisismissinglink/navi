@@ -64,14 +64,14 @@ export interface PendingChallengeSummary {
 export type RefreshOutcome =
   | {
       status: "refreshed" | "kept";
-      account_id: string;
+      account_id: number;
       session_id: string;
       validation: ValidationSummary;
       published: PublishResult;
     }
   | {
       status: "challenge";
-      account_id: string;
+      account_id: number;
       session_id: string;
       challenge: PendingChallengeSummary;
     };
@@ -84,7 +84,7 @@ export interface RefreshSummary {
   skipped: number;
   failed: number;
   results: Array<{
-    account_id: string;
+    account_id: number;
     ok: boolean;
     status: "refreshed" | "kept" | "challenge" | "skipped" | "failed";
     error?: string;
@@ -117,9 +117,13 @@ function validationSummary(account: Record<string, unknown>): ValidationSummary 
   return summary;
 }
 
+function sessionIdFor(account: AccountRecord): string {
+  return String(account.id);
+}
+
 function buildSession(account: AccountRecord, credentials: SiteCredentials): Session {
   const session: Session = {
-    id: account.id,
+    id: sessionIdFor(account),
     li_at: credentials.liAt,
     jsessionid: credentials.jsessionid,
   };
@@ -191,7 +195,7 @@ async function handleFlowOutcome(
     return {
       status: "challenge",
       account_id: account.id,
-      session_id: account.id,
+      session_id: sessionIdFor(account),
       challenge: {
         type: flow.challenge.kind,
         expires_at: flow.challenge.expiresAt,
@@ -215,7 +219,7 @@ async function handleFlowOutcome(
   return {
     status: "refreshed",
     account_id: account.id,
-    session_id: account.id,
+    session_id: sessionIdFor(account),
     validation: validationSummary(flow.account),
     published,
   };
@@ -257,7 +261,7 @@ export async function refreshAccount(
   }
 
   try {
-    const existing = await deps.sessions.getLatest(account.id);
+    const existing = await deps.sessions.getLatest(sessionIdFor(account));
 
     if (!options.force && existing) {
       try {
@@ -272,7 +276,7 @@ export async function refreshAccount(
         return {
           status: "kept",
           account_id: account.id,
-          session_id: account.id,
+          session_id: sessionIdFor(account),
           validation: validationSummary(validated),
           published,
         };
@@ -366,7 +370,7 @@ export async function refreshAccount(
 
 export async function refreshAccountById(
   deps: ProvisionDeps,
-  accountId: string,
+  accountId: number,
   options: RefreshOptions = {},
 ): Promise<RefreshOutcome> {
   const account = await deps.accounts.get(accountId);
@@ -377,7 +381,7 @@ export async function refreshAccountById(
 
 export async function resolveAccountChallenge(
   deps: ProvisionDeps,
-  accountId: string,
+  accountId: number,
   input: ResolveChallengeInput,
 ): Promise<RefreshOutcome> {
   const account = await deps.accounts.get(accountId);
@@ -462,7 +466,7 @@ export async function resolveAccountChallenge(
 
 export async function clearAccountChallenge(
   deps: ProvisionDeps,
-  accountId: string,
+  accountId: number,
 ): Promise<void> {
   const account = await deps.accounts.get(accountId);
   if (!account) throw new NaviError("account_not_found", "account not found", 404);

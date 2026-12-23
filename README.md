@@ -62,7 +62,7 @@ link session pool
 
 ```sql
 CREATE TABLE accounts (
-  id TEXT PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   username TEXT NOT NULL UNIQUE,
   password_enc TEXT NOT NULL,      -- v1.<iv-b64>.<ciphertext-b64>, AES-256-GCM
   proxy TEXT,
@@ -85,14 +85,14 @@ CREATE TABLE accounts (
 CREATE INDEX accounts_enabled ON accounts(enabled);
 ```
 
-- `id` maps directly to `session_id` in the shared session pool. Pass an existing id such as `acct-clysnelzum-01` when registering an account to rotate that pool entry in place; otherwise an `acct_<16 hex>` id is generated.
+- `id` is an auto-incrementing integer assigned by the database (`1`, `2`, `3`, …) and maps to `session_id` (`"1"`, `"2"`, `"3"`, …) in the shared session pool. Manual IDs are not accepted.
 - `last_error` stores a short sanitized `code: message` string, never raw upstream response bodies.
 
 ### LinkedIn credentials (`linkedin_credentials`)
 
 ```sql
 CREATE TABLE linkedin_credentials (
-  account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
   username TEXT NOT NULL UNIQUE,
   password_enc TEXT NOT NULL,      -- AAD: navi.account.v1:<account_id>
   totp_secret_enc TEXT,            -- AAD: navi.totp.v1:<account_id>
@@ -104,7 +104,7 @@ CREATE TABLE linkedin_credentials (
 
 ```sql
 CREATE TABLE mail_credentials (
-  account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
   provider TEXT NOT NULL,
   email TEXT NOT NULL,
   host TEXT NOT NULL,
@@ -157,7 +157,7 @@ Payload shape:
 
 ```json
 {
-  "id": "acct-clysnelzum-01",
+  "id": "1",
   "li_at": "AQED...",
   "jsessionid": "ajax:1234567890",
   "bcookie": "\"v=2&...\"",
@@ -212,7 +212,6 @@ curl -X POST "$NAVI_BASE_URL/accounts" \
   -H "Authorization: Bearer $NAVI_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
-    "id": "acct-01",
     "username": "user@example.com",
     "password": "your-linkedin-password",
     "proxy": "socks5://user:pass@host:1080",
@@ -223,14 +222,14 @@ curl -X POST "$NAVI_BASE_URL/accounts" \
 ### Verify mail credentials
 
 ```sh
-curl "$NAVI_BASE_URL/accounts/acct-01/mail?verify=true&since_days=1" \
+curl "$NAVI_BASE_URL/accounts/1/mail?verify=true&since_days=1" \
   -H "Authorization: Bearer $NAVI_ADMIN_TOKEN"
 ```
 
 ### Provision now
 
 ```sh
-curl -X POST "$NAVI_BASE_URL/admin/refresh/acct-01" \
+curl -X POST "$NAVI_BASE_URL/admin/refresh/1" \
   -H "Authorization: Bearer $NAVI_ADMIN_TOKEN"
 ```
 
@@ -240,8 +239,8 @@ Successful refresh returns only metadata:
 {
   "result": {
     "status": "refreshed",
-    "account_id": "acct-01",
-    "session_id": "acct-01",
+    "account_id": 1,
+    "session_id": "1",
     "validation": {
       "valid": true,
       "member_id": "123456789",
@@ -257,7 +256,7 @@ Successful refresh returns only metadata:
 ### Disable a session without deleting it
 
 ```sh
-curl -X PATCH "$NAVI_BASE_URL/sessions/acct-01" \
+curl -X PATCH "$NAVI_BASE_URL/sessions/1" \
   -H "Authorization: Bearer $NAVI_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"valid": false}'
@@ -267,7 +266,7 @@ curl -X PATCH "$NAVI_BASE_URL/sessions/acct-01" \
 
 `navi` exposes a Web Standard `fetch` handler and a `scheduled` event handler; it has no runtime-specific packages.
 
-1. Create a SQLite-compatible database and apply [`migrations/`](./migrations/) in order (`0001_session_versions.sql` through `0006_refresh_lock.sql`). The session table is safe to apply over an existing `link` pool store.
+1. Create a SQLite-compatible database and apply [`migrations/`](./migrations/) in order (`0001_session_versions.sql` through `0007_integer_account_ids.sql`). The session table is safe to apply over an existing `link` pool store.
 2. Bind the database as `DB`. The binding must implement `prepare().bind()/.first()/.all()/.run()` and `batch()` (see [`src/db/types.ts`](./src/db/types.ts)).
 3. Set secrets:
    - `NAVI_ADMIN_TOKEN` — bearer token for the admin API;

@@ -17,7 +17,7 @@ export interface PublicMailCredentials {
 }
 
 export interface AccountRecord {
-  id: string;
+  id: number;
   username: string;
   passwordEnc: string;
   proxy?: string;
@@ -50,7 +50,7 @@ export interface PendingChallengeRecord {
 
 /** Account shape returned by the API. Never contains password/TOTP/mail auth material. */
 export interface PublicAccount {
-  id: string;
+  id: number;
   username: string;
   proxy?: string;
   user_agent?: string;
@@ -72,12 +72,14 @@ export interface PublicAccount {
 }
 
 export interface CreateAccountInput {
-  id?: string;
   username: string;
-  passwordEnc: string;
   proxy?: string;
   userAgent?: string;
   enabled?: boolean;
+}
+
+export interface EncryptedAccountSecrets {
+  passwordEnc: string;
   totpSecretEnc?: string;
   mail?: Omit<MailCredentialsRecord, "updatedAt">;
 }

@@ -15,7 +15,7 @@ export function buildOpenApiSpec(serverUrl?: string): Record<string, unknown> {
     name: "id",
     in: "path",
     required: true,
-    schema: { type: "string", pattern: "^[A-Za-z0-9._:-]{1,128}$" },
+    schema: { type: "integer", minimum: 1 },
   };
   const bearer = [{ bearerAuth: [] }];
 
@@ -234,7 +234,7 @@ export function buildOpenApiSpec(serverUrl?: string): Record<string, unknown> {
                   challenge: {
                     type: "object",
                     properties: {
-                      account_id: { type: "string" },
+                      account_id: { type: "integer" },
                       type: { type: "string" },
                       expires_at: { type: "string", format: "date-time" },
                     },
@@ -476,7 +476,7 @@ export function buildOpenApiSpec(serverUrl?: string): Record<string, unknown> {
         Account: {
           type: "object",
           properties: {
-            id: { type: "string" },
+            id: { type: "integer" },
             username: { type: "string" },
             proxy: { type: "string" },
             user_agent: { type: "string" },
@@ -505,7 +505,6 @@ export function buildOpenApiSpec(serverUrl?: string): Record<string, unknown> {
         CreateAccountRequest: {
           type: "object",
           properties: {
-            id: { type: "string" },
             username: { type: "string" },
             password: { type: "string" },
             totp_secret: { type: "string" },

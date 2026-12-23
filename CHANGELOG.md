@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (Breaking)
 
+- **Database-assigned integer account IDs** (`migrations/0007_integer_account_ids.sql`, `src/accounts/`, `src/app.ts`, `src/provision.ts`, `src/openapi.ts`):
+  - `accounts.id` is now `INTEGER PRIMARY KEY AUTOINCREMENT` (`1`, `2`, `3`, …) and `linkedin_credentials.account_id` / `mail_credentials.account_id` reference it as `INTEGER`.
+  - Manual `id` values are rejected on `POST /accounts`, and `/accounts/{id}*`, `/sessions/{id}`, and `/admin/refresh/{id}` require positive integer IDs.
 - **RFC-compliant RESTful HTTP API** (`src/app.ts`, `src/navi-error.ts`, `src/sessions/sql.ts`, `src/index.ts`):
   - All error responses now return **RFC 9457 Problem Details** (`application/problem+json; charset=utf-8`).
   - Added `405 Method Not Allowed` with `Allow` header, `HEAD` and `OPTIONS` support, `WWW-Authenticate: Bearer realm="navi"` on `401`, `Retry-After` on `429`, `415 Unsupported Media Type` on non-JSON write bodies, and `Location` header on `201 Created` (`POST /accounts`).

@@ -62,19 +62,19 @@ export async function importCredentialKey(raw: string): Promise<CryptoKey> {
   ]);
 }
 
-export function accountAad(accountId: string): string {
+export function accountAad(accountId: number | string): string {
   return `navi.account.v1:${accountId}`;
 }
 
-export function totpAad(accountId: string): string {
+export function totpAad(accountId: number | string): string {
   return `navi.totp.v1:${accountId}`;
 }
 
-export function challengeAad(accountId: string): string {
+export function challengeAad(accountId: number | string): string {
   return `navi.challenge.v1:${accountId}`;
 }
 
-export function mailAad(accountId: string): string {
+export function mailAad(accountId: number | string): string {
   return `navi.mail.v1:${accountId}`;
 }
 

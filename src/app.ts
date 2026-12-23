@@ -1,5 +1,4 @@
 import type { AccountStore } from "./accounts/store.js";
-import { newAccountId } from "./accounts/id.js";
 import { type AccountRecord, toPublicAccount, type UpdateAccountPatch } from "./accounts/types.js";
 import { accountAad, decryptSecret, encryptSecret, mailAad, totpAad } from "./crypto.js";
 import {
@@ -20,7 +19,7 @@ import type { SqlSessionStore } from "./sessions/sql.js";
 import { normalizeTotpSecret } from "./totp.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
-const ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+const INTEGER_ID_PATTERN = /^[1-9]\d{0,15}$/;
 const PROXY_SCHEMES = new Set(["http:", "https:", "socks5:", "socks5h:"]);
 
 export interface AppDeps extends ProvisionDeps {
@@ -220,20 +219,26 @@ function parseSinceDaysQuery(url: URL): number {
   return parsed;
 }
 
-function idFromPath(path: string, pattern: RegExp): string | null {
+function accountIdFromPath(path: string, pattern: RegExp): number | null {
   const match = pattern.exec(path);
   if (!match) return null;
-  let id: string;
+  let raw: string;
   try {
-    id = decodeURIComponent(match[1] ?? "");
+    raw = decodeURIComponent(match[1] ?? "");
   } catch {
     throw new NaviError("invalid_request", "invalid id", 400);
   }
-  if (!ID_PATTERN.test(id)) throw new NaviError("invalid_request", "invalid id", 400);
+  if (!INTEGER_ID_PATTERN.test(raw)) {
+    throw new NaviError("invalid_request", "id must be a positive integer", 400);
+  }
+  const id = Number(raw);
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    throw new NaviError("invalid_request", "id must be a positive integer", 400);
+  }
   return id;
 }
 
-async function encryptMailInput(key: CryptoKey, accountId: string, raw: unknown) {
+async function encryptMailInput(key: CryptoKey, accountId: number, raw: unknown) {
   const creds = parseMailCredentialsInput(raw);
   const authEnc = await encryptSecret(key, JSON.stringify(creds.auth), mailAad(accountId));
   return {
@@ -307,56 +312,54 @@ export function createApp(deps: AppDeps): NaviApp {
       }
       if (method === "POST") {
         const body = await readJson(request);
+        if (body.id !== undefined) {
+          throw new NaviError("invalid_request", "id is assigned automatically by the database", 400);
+        }
         const username = requireString(body, "username", 320).trim();
         const password = requireString(body, "password", 512);
-        let id: string | undefined;
-        if (body.id !== undefined) {
-          if (typeof body.id !== "string" || !ID_PATTERN.test(body.id.trim())) {
-            throw new NaviError("invalid_request", "id is invalid", 400);
-          }
-          id = body.id.trim();
-        }
         const proxy = parseProxy(body);
         const userAgent = optionalString(body, "user_agent", 1024);
         const enabled = optionalBoolean(body, "enabled") ?? true;
         const rawTotp = optionalString(body, "totp_secret", 512);
-        const accountId = id ?? newAccountId();
-        const passwordEnc = await encryptSecret(deps.key, password, accountAad(accountId));
-        let totpSecretEnc: string | undefined;
-        if (rawTotp) {
-          totpSecretEnc = await encryptSecret(
-            deps.key,
-            normalizeTotpSecret(rawTotp),
-            totpAad(accountId),
-          );
+        const normalizedTotp = rawTotp ? normalizeTotpSecret(rawTotp) : undefined;
+        const rawMail = body.mail !== undefined && body.mail !== null ? body.mail : undefined;
+        if (rawMail !== undefined) {
+          parseMailCredentialsInput(rawMail);
         }
-        const mail =
-          body.mail !== undefined && body.mail !== null
-            ? await encryptMailInput(deps.key, accountId, body.mail)
-            : undefined;
         const account = await deps.accounts.create(
           {
-            id: accountId,
             username,
-            passwordEnc,
             ...(proxy ? { proxy } : {}),
             ...(userAgent ? { userAgent } : {}),
-            ...(totpSecretEnc ? { totpSecretEnc } : {}),
-            ...(mail ? { mail } : {}),
             enabled,
+          },
+          async (accountId) => {
+            const passwordEnc = await encryptSecret(deps.key, password, accountAad(accountId));
+            const totpSecretEnc = normalizedTotp
+              ? await encryptSecret(deps.key, normalizedTotp, totpAad(accountId))
+              : undefined;
+            const mail =
+              rawMail !== undefined
+                ? await encryptMailInput(deps.key, accountId, rawMail)
+                : undefined;
+            return {
+              passwordEnc,
+              ...(totpSecretEnc ? { totpSecretEnc } : {}),
+              ...(mail ? { mail } : {}),
+            };
           },
           (deps.now?.() ?? new Date()).toISOString(),
         );
         return json(
           201,
           { account: toPublicAccount(account) },
-          { location: `/accounts/${encodeURIComponent(account.id)}` },
+          { location: `/accounts/${account.id}` },
         );
       }
       return methodNotAllowed(allowed, path);
     }
 
-    const challengePath = idFromPath(path, /^\/accounts\/([^/]+)\/challenge$/);
+    const challengePath = accountIdFromPath(path, /^\/accounts\/([^/]+)\/challenge$/);
     if (challengePath) {
       const allowed = ["GET", "HEAD", "POST", "DELETE", "OPTIONS"];
       if (method === "OPTIONS") return optionsResponse(allowed);
@@ -397,7 +400,7 @@ export function createApp(deps: AppDeps): NaviApp {
       return methodNotAllowed(allowed, path);
     }
 
-    const mailPath = idFromPath(path, /^\/accounts\/([^/]+)\/mail$/);
+    const mailPath = accountIdFromPath(path, /^\/accounts\/([^/]+)\/mail$/);
     if (mailPath) {
       const allowed = ["GET", "HEAD", "PUT", "DELETE", "OPTIONS"];
       if (method === "OPTIONS") return optionsResponse(allowed);
@@ -460,7 +463,7 @@ export function createApp(deps: AppDeps): NaviApp {
       return methodNotAllowed(allowed, path);
     }
 
-    const accountPath = idFromPath(path, /^\/accounts\/([^/]+)$/);
+    const accountPath = accountIdFromPath(path, /^\/accounts\/([^/]+)$/);
     if (accountPath) {
       const allowed = ["GET", "HEAD", "PATCH", "DELETE", "OPTIONS"];
       if (method === "OPTIONS") return optionsResponse(allowed);
@@ -530,7 +533,7 @@ export function createApp(deps: AppDeps): NaviApp {
       return json(200, { summary });
     }
 
-    const adminRefreshPath = idFromPath(path, /^\/admin\/refresh\/([^/]+)$/);
+    const adminRefreshPath = accountIdFromPath(path, /^\/admin\/refresh\/([^/]+)$/);
     if (adminRefreshPath) {
       const allowed = ["POST", "OPTIONS"];
       if (method === "OPTIONS") return optionsResponse(allowed);
@@ -549,12 +552,13 @@ export function createApp(deps: AppDeps): NaviApp {
       return json(200, { sessions });
     }
 
-    const sessionPath = idFromPath(path, /^\/sessions\/([^/]+)$/);
+    const sessionPath = accountIdFromPath(path, /^\/sessions\/([^/]+)$/);
     if (sessionPath) {
+      const sessionId = String(sessionPath);
       const allowed = ["GET", "HEAD", "PATCH", "OPTIONS"];
       if (method === "OPTIONS") return optionsResponse(allowed);
       if (method === "GET") {
-        const session = await deps.sessions.getLatestMeta(sessionPath);
+        const session = await deps.sessions.getLatestMeta(sessionId);
         if (!session) throw new NaviError("session_not_found", "session not found", 404);
         return json(200, { session });
       }
@@ -563,8 +567,8 @@ export function createApp(deps: AppDeps): NaviApp {
         if (typeof body.valid !== "boolean") {
           throw new NaviError("invalid_request", "valid must be a boolean", 400);
         }
-        await deps.sessions.setValid(sessionPath, body.valid);
-        const session = await deps.sessions.getLatestMeta(sessionPath);
+        await deps.sessions.setValid(sessionId, body.valid);
+        const session = await deps.sessions.getLatestMeta(sessionId);
         return json(200, { session });
       }
       return methodNotAllowed(allowed, path);

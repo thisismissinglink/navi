@@ -2,6 +2,7 @@ import type {
   AccountRecord,
   CreateAccountInput,
   DisabledStateRecord,
+  EncryptedAccountSecrets,
   MailCredentialsRecord,
   PendingChallengeRecord,
   RefreshMark,
@@ -10,26 +11,30 @@ import type {
 
 export interface AccountStore {
   list(): Promise<AccountRecord[]>;
-  get(id: string): Promise<AccountRecord | null>;
-  create(input: CreateAccountInput, now: string): Promise<AccountRecord>;
-  update(id: string, patch: UpdateAccountPatch, now: string): Promise<AccountRecord | null>;
-  remove(id: string): Promise<boolean>;
-  markRefresh(id: string, mark: RefreshMark, now: string): Promise<void>;
+  get(id: number): Promise<AccountRecord | null>;
+  create(
+    input: CreateAccountInput,
+    encryptForId: (id: number) => Promise<EncryptedAccountSecrets>,
+    now: string,
+  ): Promise<AccountRecord>;
+  update(id: number, patch: UpdateAccountPatch, now: string): Promise<AccountRecord | null>;
+  remove(id: number): Promise<boolean>;
+  markRefresh(id: number, mark: RefreshMark, now: string): Promise<void>;
   setPendingChallenge(
-    id: string,
+    id: number,
     pending: PendingChallengeRecord | null,
     now: string,
   ): Promise<void>;
-  setCooldown(id: string, until: string | null, now: string): Promise<void>;
+  setCooldown(id: number, until: string | null, now: string): Promise<void>;
   setDisabledState(
-    id: string,
+    id: number,
     state: DisabledStateRecord | null,
     now: string,
   ): Promise<void>;
-  acquireRefreshLock(id: string, lockUntil: string, now: string): Promise<boolean>;
-  releaseRefreshLock(id: string): Promise<void>;
+  acquireRefreshLock(id: number, lockUntil: string, now: string): Promise<boolean>;
+  releaseRefreshLock(id: number): Promise<void>;
   setMailCredentials(
-    id: string,
+    id: number,
     mail: Omit<MailCredentialsRecord, "updatedAt"> | null,
     now: string,
   ): Promise<void>;

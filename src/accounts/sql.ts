@@ -1,12 +1,12 @@
 import type { SqlDatabaseLike, SqlStatementLike } from "../db/types.js";
 import type { MailProviderId } from "../mail/contracts.js";
 import { NaviError } from "../navi-error.js";
-import { newAccountId } from "./id.js";
 import type { AccountStore } from "./store.js";
 import type {
   AccountRecord,
   CreateAccountInput,
   DisabledStateRecord,
+  EncryptedAccountSecrets,
   MailCredentialsRecord,
   PendingChallengeRecord,
   RefreshMark,
@@ -14,7 +14,7 @@ import type {
 } from "./types.js";
 
 interface AccountRow {
-  id: string;
+  id: number;
   username: string;
   password_enc: string;
   proxy: string | null;
@@ -110,7 +110,7 @@ function fromRow(row: AccountRow): AccountRecord {
       : undefined;
 
   return {
-    id: row.id,
+    id: Number(row.id),
     username: row.username,
     passwordEnc: row.password_enc,
     ...(row.proxy !== null ? { proxy: row.proxy } : {}),
@@ -139,7 +139,7 @@ function fromRow(row: AccountRow): AccountRecord {
 
 function mailWriteStatement(
   db: SqlDatabaseLike,
-  id: string,
+  id: number,
   mail: Omit<MailCredentialsRecord, "updatedAt"> | null,
   now: string,
 ): SqlStatementLike {
@@ -157,7 +157,7 @@ export class SqlAccountStore implements AccountStore {
   async list(): Promise<AccountRecord[]> {
     try {
       const result = await this.db
-        .prepare(`${SELECT_ACCOUNTS_SQL} ORDER BY a.created_at ASC`)
+        .prepare(`${SELECT_ACCOUNTS_SQL} ORDER BY a.id ASC`)
         .all<AccountRow>();
       return (result.results ?? []).map(fromRow);
     } catch {
@@ -165,7 +165,7 @@ export class SqlAccountStore implements AccountStore {
     }
   }
 
-  async get(id: string): Promise<AccountRecord | null> {
+  async get(id: number): Promise<AccountRecord | null> {
     try {
       const row = await this.db
         .prepare(`${SELECT_ACCOUNTS_SQL} WHERE a.id = ?`)
@@ -177,76 +177,99 @@ export class SqlAccountStore implements AccountStore {
     }
   }
 
-  async create(input: CreateAccountInput, now: string): Promise<AccountRecord> {
-    const mail: MailCredentialsRecord | undefined = input.mail
-      ? { ...input.mail, updatedAt: now }
-      : undefined;
-    const record: AccountRecord = {
-      id: input.id ?? newAccountId(),
-      username: input.username,
-      passwordEnc: input.passwordEnc,
-      ...(input.proxy ? { proxy: input.proxy } : {}),
-      ...(input.userAgent ? { userAgent: input.userAgent } : {}),
-      enabled: input.enabled ?? true,
-      createdAt: now,
-      updatedAt: now,
-      ...(input.totpSecretEnc ? { totpSecretEnc: input.totpSecretEnc } : {}),
-      ...(mail ? { mail } : {}),
-    };
-
-    const statements: SqlStatementLike[] = [
-      this.db
+  async create(
+    input: CreateAccountInput,
+    encryptForId: (id: number) => Promise<EncryptedAccountSecrets>,
+    now: string,
+  ): Promise<AccountRecord> {
+    const enabled = input.enabled ?? true;
+    let id: number;
+    try {
+      const inserted = await this.db
         .prepare(
           `INSERT INTO accounts
-             (id,username,password_enc,proxy,user_agent,enabled,totp_secret_enc,created_at,updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?)`,
+             (username,password_enc,proxy,user_agent,enabled,created_at,updated_at)
+           VALUES (?,?,?,?,?,?,?)`,
         )
         .bind(
-          record.id,
-          record.username,
-          record.passwordEnc,
-          record.proxy ?? null,
-          record.userAgent ?? null,
-          record.enabled ? 1 : 0,
-          record.totpSecretEnc ?? null,
-          record.createdAt,
-          record.updatedAt,
-        ),
-      this.db
-        .prepare(
-          `INSERT INTO linkedin_credentials
-             (account_id,username,password_enc,totp_secret_enc,updated_at)
-           VALUES (?,?,?,?,?)`,
+          input.username,
+          "",
+          input.proxy ?? null,
+          input.userAgent ?? null,
+          enabled ? 1 : 0,
+          now,
+          now,
         )
-        .bind(
-          record.id,
-          record.username,
-          record.passwordEnc,
-          record.totpSecretEnc ?? null,
-          record.updatedAt,
-        ),
-    ];
-    if (mail) {
-      statements.push(mailWriteStatement(this.db, record.id, input.mail ?? null, now));
-    }
-
-    try {
-      await this.db.batch(statements);
+        .run();
+      const rawId = Number(inserted.meta?.last_row_id);
+      if (!Number.isSafeInteger(rawId) || rawId <= 0) {
+        throw new NaviError("account_store_error", "database did not return an account id", 500);
+      }
+      id = rawId;
     } catch (error) {
+      if (error instanceof NaviError) throw error;
       if (/unique|constraint/i.test(String(error))) {
         throw new NaviError(
           "duplicate_account",
-          "an account with that username or id already exists",
+          "an account with that username already exists",
           409,
         );
       }
       throw new NaviError("account_store_error", "could not create the account", 500);
     }
-    return record;
+
+    try {
+      const secrets = await encryptForId(id);
+      const statements: SqlStatementLike[] = [
+        this.db
+          .prepare(
+            "UPDATE accounts SET password_enc = ?, totp_secret_enc = ?, updated_at = ? WHERE id = ?",
+          )
+          .bind(secrets.passwordEnc, secrets.totpSecretEnc ?? null, now, id),
+        this.db
+          .prepare(
+            `INSERT INTO linkedin_credentials
+               (account_id,username,password_enc,totp_secret_enc,updated_at)
+             VALUES (?,?,?,?,?)`,
+          )
+          .bind(id, input.username, secrets.passwordEnc, secrets.totpSecretEnc ?? null, now),
+      ];
+      if (secrets.mail) {
+        statements.push(mailWriteStatement(this.db, id, secrets.mail, now));
+      }
+      await this.db.batch(statements);
+
+      const mail: MailCredentialsRecord | undefined = secrets.mail
+        ? { ...secrets.mail, updatedAt: now }
+        : undefined;
+      return {
+        id,
+        username: input.username,
+        passwordEnc: secrets.passwordEnc,
+        ...(input.proxy ? { proxy: input.proxy } : {}),
+        ...(input.userAgent ? { userAgent: input.userAgent } : {}),
+        enabled,
+        createdAt: now,
+        updatedAt: now,
+        ...(secrets.totpSecretEnc ? { totpSecretEnc: secrets.totpSecretEnc } : {}),
+        ...(mail ? { mail } : {}),
+      };
+    } catch (error) {
+      await this.db.prepare("DELETE FROM accounts WHERE id = ?").bind(id).run().catch(() => {});
+      if (error instanceof NaviError) throw error;
+      if (/unique|constraint/i.test(String(error))) {
+        throw new NaviError(
+          "duplicate_account",
+          "an account with that username already exists",
+          409,
+        );
+      }
+      throw new NaviError("account_store_error", "could not create the account", 500);
+    }
   }
 
   async update(
-    id: string,
+    id: number,
     patch: UpdateAccountPatch,
     now: string,
   ): Promise<AccountRecord | null> {
@@ -320,7 +343,7 @@ export class SqlAccountStore implements AccountStore {
     return this.get(id);
   }
 
-  async remove(id: string): Promise<boolean> {
+  async remove(id: number): Promise<boolean> {
     try {
       const results = await this.db.batch<{ meta?: { changes?: number } }>([
         this.db.prepare("DELETE FROM mail_credentials WHERE account_id = ?").bind(id),
@@ -333,7 +356,7 @@ export class SqlAccountStore implements AccountStore {
     }
   }
 
-  async markRefresh(id: string, mark: RefreshMark, now: string): Promise<void> {
+  async markRefresh(id: number, mark: RefreshMark, now: string): Promise<void> {
     try {
       await this.db
         .prepare("UPDATE accounts SET last_refresh_at = ?, last_error = ?, updated_at = ? WHERE id = ?")
@@ -345,7 +368,7 @@ export class SqlAccountStore implements AccountStore {
   }
 
   async setPendingChallenge(
-    id: string,
+    id: number,
     pending: PendingChallengeRecord | null,
     now: string,
   ): Promise<void> {
@@ -380,7 +403,7 @@ export class SqlAccountStore implements AccountStore {
     }
   }
 
-  async setCooldown(id: string, until: string | null, now: string): Promise<void> {
+  async setCooldown(id: number, until: string | null, now: string): Promise<void> {
     try {
       await this.db
         .prepare(
@@ -394,7 +417,7 @@ export class SqlAccountStore implements AccountStore {
   }
 
   async setDisabledState(
-    id: string,
+    id: number,
     state: DisabledStateRecord | null,
     now: string,
   ): Promise<void> {
@@ -421,7 +444,7 @@ export class SqlAccountStore implements AccountStore {
     }
   }
 
-  async acquireRefreshLock(id: string, lockUntil: string, now: string): Promise<boolean> {
+  async acquireRefreshLock(id: number, lockUntil: string, now: string): Promise<boolean> {
     try {
       const result = await this.db
         .prepare(
@@ -438,7 +461,7 @@ export class SqlAccountStore implements AccountStore {
     }
   }
 
-  async releaseRefreshLock(id: string): Promise<void> {
+  async releaseRefreshLock(id: number): Promise<void> {
     try {
       await this.db
         .prepare("UPDATE accounts SET refresh_lock_until = NULL WHERE id = ?")
@@ -450,7 +473,7 @@ export class SqlAccountStore implements AccountStore {
   }
 
   async setMailCredentials(
-    id: string,
+    id: number,
     mail: Omit<MailCredentialsRecord, "updatedAt"> | null,
     now: string,
   ): Promise<void> {

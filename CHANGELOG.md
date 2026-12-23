@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Disabled / restricted account detection & re-evaluation scheduling** (`migrations/0005_account_disabled.sql`, `src/site/linkedin/authenticator.ts`, `src/provision.ts`, `src/accounts/`):
+  - Detects disabled, locked, suspended, hibernated, and temporarily restricted accounts across both UAS login responses and web checkpoint pages (English/Spanish copy, URLs, and embedded JSON timestamps).
+  - Extracts explicit lift dates and relative retry durations (e.g., `"try again in 24 hours"`), falling back to per-reason intervals (`6h` restricted, `12h` locked, `24h` disabled, `72h` suspended/hibernated).
+  - Persists `disabled_reason` and `next_eval_at` on `accounts` (indexed) and skips scheduled sweeps until `next_eval_at` is reached, automatically re-evaluating once due and clearing the state on recovery.
+
 ### Changed
 
 - **RFC-compliant RESTful HTTP API** (`src/app.ts`, `src/navi-error.ts`, `src/sessions/sql.ts`):

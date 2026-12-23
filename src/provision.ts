@@ -19,6 +19,7 @@ import type { PublishResult, Session } from "./sessions/types.js";
 import type { SqlSessionStore } from "./sessions/sql.js";
 import type { SiteCredentials } from "./site/contracts.js";
 import {
+  type AccountDisabledReason,
   AccountRestrictedError,
   type AuthFlowResult,
   type AuthOptions,
@@ -27,7 +28,13 @@ import {
   type LinkedInAuthenticator,
 } from "./site/linkedin/authenticator.js";
 
-const DEFAULT_RESTRICTION_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+const DEFAULT_NEXT_EVAL_MS: Record<AccountDisabledReason, number> = {
+  temporarily_restricted: 6 * 60 * 60 * 1000,
+  account_locked: 12 * 60 * 60 * 1000,
+  account_disabled: 24 * 60 * 60 * 1000,
+  account_suspended: 72 * 60 * 60 * 1000,
+  account_hibernated: 72 * 60 * 60 * 1000,
+};
 
 export interface ProvisionDeps {
   accounts: AccountStore;
@@ -79,6 +86,8 @@ export interface RefreshSummary {
     ok: boolean;
     status: "refreshed" | "kept" | "challenge" | "skipped" | "failed";
     error?: string;
+    disabled_reason?: string;
+    next_eval_at?: string;
     challenge?: PendingChallengeSummary;
     published?: PublishResult;
   }>;
@@ -131,8 +140,24 @@ function sessionToCredentials(session: Session): SiteCredentials {
   return creds;
 }
 
-function isInCooldown(account: AccountRecord, nowIso: string): boolean {
-  return Boolean(account.cooldownUntil && account.cooldownUntil > nowIso);
+function effectiveNextEvalAt(account: AccountRecord): string | undefined {
+  return account.nextEvalAt ?? account.cooldownUntil;
+}
+
+function isAwaitingReevaluation(account: AccountRecord, nowIso: string): boolean {
+  const nextEvalAt = effectiveNextEvalAt(account);
+  return Boolean(nextEvalAt && nextEvalAt > nowIso);
+}
+
+function computeNextEvalAt(error: AccountRestrictedError, now: Date): string {
+  if (error.liftAt) {
+    const parsed = Date.parse(error.liftAt);
+    if (Number.isFinite(parsed) && parsed > now.getTime()) {
+      return new Date(parsed).toISOString();
+    }
+  }
+  const delayMs = DEFAULT_NEXT_EVAL_MS[error.reason] ?? DEFAULT_NEXT_EVAL_MS.temporarily_restricted;
+  return new Date(now.getTime() + delayMs).toISOString();
 }
 
 async function handleFlowOutcome(
@@ -183,7 +208,7 @@ async function handleFlowOutcome(
   }
 
   await deps.accounts.setPendingChallenge(account.id, null, nowIso);
-  await deps.accounts.setCooldown(account.id, null, nowIso);
+  await deps.accounts.setDisabledState(account.id, null, nowIso);
   await deps.accounts.markRefresh(account.id, { ok: true }, nowIso);
   return {
     status: "refreshed",
@@ -208,14 +233,16 @@ export async function refreshAccount(
   const now = nowDate(deps);
   const nowIso = now.toISOString();
 
-  if (!options.force && isInCooldown(account, nowIso)) {
-    const untilMs = account.cooldownUntil ? Date.parse(account.cooldownUntil) : Number.NaN;
+  if (!options.force && isAwaitingReevaluation(account, nowIso)) {
+    const nextEvalAt = effectiveNextEvalAt(account)!;
+    const untilMs = Date.parse(nextEvalAt);
     const retryAfter = Number.isFinite(untilMs)
       ? Math.max(1, Math.ceil((untilMs - now.getTime()) / 1000))
       : undefined;
+    const reasonPrefix = account.disabledReason ? `${account.disabledReason}; ` : "";
     throw new NaviError(
       "account_cooldown",
-      `account is in cooldown until ${account.cooldownUntil}`,
+      `${reasonPrefix}next evaluation scheduled for ${nextEvalAt}`,
       429,
       retryAfter,
     );
@@ -231,7 +258,7 @@ export async function refreshAccount(
       );
       const published = await deps.sessions.publish([existing]);
       await deps.accounts.setPendingChallenge(account.id, null, nowIso);
-      await deps.accounts.setCooldown(account.id, null, nowIso);
+      await deps.accounts.setDisabledState(account.id, null, nowIso);
       await deps.accounts.markRefresh(account.id, { ok: true }, nowIso);
       return {
         status: "kept",
@@ -309,9 +336,12 @@ export async function refreshAccount(
     }
   } catch (error) {
     if (error instanceof AccountRestrictedError) {
-      const until =
-        error.liftAt ?? new Date(now.getTime() + DEFAULT_RESTRICTION_COOLDOWN_MS).toISOString();
-      await deps.accounts.setCooldown(account.id, until, nowIso);
+      const nextEvalAt = computeNextEvalAt(error, now);
+      await deps.accounts.setDisabledState(
+        account.id,
+        { reason: error.reason, nextEvalAt },
+        nowIso,
+      );
       await deps.accounts.setPendingChallenge(account.id, null, nowIso);
     }
     const navi = toNaviError(error);
@@ -389,9 +419,12 @@ export async function resolveAccountChallenge(
     );
   } catch (error) {
     if (error instanceof AccountRestrictedError) {
-      const until =
-        error.liftAt ?? new Date(now.getTime() + DEFAULT_RESTRICTION_COOLDOWN_MS).toISOString();
-      await deps.accounts.setCooldown(account.id, until, nowIso);
+      const nextEvalAt = computeNextEvalAt(error, now);
+      await deps.accounts.setDisabledState(
+        account.id,
+        { reason: error.reason, nextEvalAt },
+        nowIso,
+      );
       await deps.accounts.setPendingChallenge(account.id, null, nowIso);
     }
     const navi = toNaviError(error);
@@ -413,7 +446,7 @@ export async function clearAccountChallenge(
   if (!account) throw new NaviError("account_not_found", "account not found", 404);
   const nowIso = nowDate(deps).toISOString();
   await deps.accounts.setPendingChallenge(account.id, null, nowIso);
-  await deps.accounts.setCooldown(account.id, null, nowIso);
+  await deps.accounts.setDisabledState(account.id, null, nowIso);
 }
 
 /** Cron/administrative sweep. One failure or challenge does not stop the others. */
@@ -434,13 +467,16 @@ export async function refreshAllAccounts(
   };
 
   for (const account of accounts) {
-    if (!options.force && isInCooldown(account, nowIso)) {
+    if (!options.force && isAwaitingReevaluation(account, nowIso)) {
+      const nextEvalAt = effectiveNextEvalAt(account)!;
       summary.skipped++;
       summary.results.push({
         account_id: account.id,
         ok: false,
         status: "skipped",
-        error: `account_cooldown: until ${account.cooldownUntil}`,
+        ...(account.disabledReason ? { disabled_reason: account.disabledReason } : {}),
+        next_eval_at: nextEvalAt,
+        error: `${account.disabledReason ?? "account_cooldown"}: next evaluation at ${nextEvalAt}`,
       });
       continue;
     }

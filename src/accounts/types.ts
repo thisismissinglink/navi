@@ -32,7 +32,14 @@ export interface AccountRecord {
   pendingChallengeType?: string;
   pendingChallengeExpiresAt?: string;
   cooldownUntil?: string;
+  disabledReason?: string;
+  nextEvalAt?: string;
   mail?: MailCredentialsRecord;
+}
+
+export interface DisabledStateRecord {
+  reason: string;
+  nextEvalAt: string;
 }
 
 export interface PendingChallengeRecord {
@@ -60,6 +67,8 @@ export interface PublicAccount {
     expires_at: string;
   };
   cooldown_until?: string;
+  disabled_reason?: string;
+  next_eval_at?: string;
 }
 
 export interface CreateAccountInput {
@@ -120,5 +129,7 @@ export function toPublicAccount(account: AccountRecord): PublicAccount {
         }
       : {}),
     ...(account.cooldownUntil ? { cooldown_until: account.cooldownUntil } : {}),
+    ...(account.disabledReason ? { disabled_reason: account.disabledReason } : {}),
+    ...(account.nextEvalAt ? { next_eval_at: account.nextEvalAt } : {}),
   };
 }

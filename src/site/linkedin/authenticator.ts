@@ -75,10 +75,18 @@ export interface AuthOptions {
   now?: () => Date;
 }
 
+export type AccountDisabledReason =
+  | "temporarily_restricted"
+  | "account_disabled"
+  | "account_locked"
+  | "account_suspended"
+  | "account_hibernated";
+
 export class AccountRestrictedError extends LinkError {
   constructor(
     message: string,
     public readonly liftAt?: string,
+    public readonly reason: AccountDisabledReason = "temporarily_restricted",
   ) {
     super("account_restricted", message, { status: 403, retryable: false });
   }
@@ -90,6 +98,7 @@ interface PageInspection {
   kind: "restricted" | "challenge" | "login" | "none";
   message?: string;
   liftAt?: string;
+  reason?: AccountDisabledReason;
   state?: ChallengeState;
 }
 
@@ -243,6 +252,15 @@ export class LinkedInAuthenticator implements SiteAuthenticator {
       }
       // UAS challenge pages are web checkpoints; start the web sign-in flow.
       return null;
+    }
+
+    const uasDisabled = detectUasDisabledResult(result, resp.status, resp.body, now);
+    if (uasDisabled) {
+      throw new AccountRestrictedError(
+        uasDisabled.message,
+        uasDisabled.liftAt,
+        uasDisabled.reason,
+      );
     }
 
     if (
@@ -511,15 +529,14 @@ export class LinkedInAuthenticator implements SiteAuthenticator {
     const text = visibleText(body);
     const lowerText = text.toLowerCase();
 
-    const restriction = parseRestriction(text, body);
-    if (
-      restriction ||
-      /rehab[-_ ]?challenge|rehabRestrictionChallenge/i.test(body) ||
-      /temporarily restricted|restriction will be lifted/i.test(lowerText)
-    ) {
-      const liftAt = restriction?.liftAt;
-      const message = restriction?.message ?? "LinkedIn temporarily restricted this account";
-      return { kind: "restricted", message, ...(liftAt ? { liftAt } : {}) };
+    const restriction = parseRestriction(text, body, url, now);
+    if (restriction) {
+      return {
+        kind: "restricted",
+        message: restriction.message,
+        reason: restriction.reason,
+        ...(restriction.liftAt ? { liftAt: restriction.liftAt } : {}),
+      };
     }
 
     if (
@@ -633,6 +650,7 @@ export class LinkedInAuthenticator implements SiteAuthenticator {
     return new AccountRestrictedError(
       inspection.message ?? "LinkedIn temporarily restricted this account",
       inspection.liftAt,
+      inspection.reason ?? "temporarily_restricted",
     );
   }
 
@@ -875,51 +893,209 @@ function detectVerifyError(text: string): "rejected" | "expired" | null {
   return null;
 }
 
+function detectUasDisabledResult(
+  loginResult: string,
+  status: number,
+  body: string,
+  now: Date,
+): { reason: AccountDisabledReason; message: string; liftAt?: string } | null {
+  const code = loginResult.trim().toUpperCase();
+  const parsedFromBody = parseRestriction(body, body, "", now);
+  if (parsedFromBody) return parsedFromBody;
+
+  if (/^(?:ACCOUNT|USER|MEMBER)_DISABLED$|^DISABLED$/.test(code)) {
+    return {
+      reason: "account_disabled",
+      message: "LinkedIn reported that this account is disabled",
+    };
+  }
+  if (/^(?:ACCOUNT|USER|MEMBER)_LOCKED$|^LOCKED$/.test(code)) {
+    return {
+      reason: "account_locked",
+      message: "LinkedIn reported that this account is locked",
+    };
+  }
+  if (/^(?:ACCOUNT|USER|MEMBER)_SUSPENDED$|^SUSPENDED$/.test(code)) {
+    return {
+      reason: "account_suspended",
+      message: "LinkedIn reported that this account is suspended",
+    };
+  }
+  if (/^(?:ACCOUNT|USER|MEMBER)_HIBERNATED$|^HIBERNATED$/.test(code)) {
+    return {
+      reason: "account_hibernated",
+      message: "LinkedIn reported that this account is hibernated",
+    };
+  }
+  if (/^(?:ACCOUNT|USER|MEMBER)_RESTRICTED$|^RESTRICTED$/.test(code)) {
+    return {
+      reason: "temporarily_restricted",
+      message: "LinkedIn reported that this account is restricted",
+    };
+  }
+  if (status === 403 && code !== "" && code !== "CHALLENGE") {
+    return {
+      reason: "account_disabled",
+      message: `LinkedIn denied access to this account (${code})`,
+    };
+  }
+  return null;
+}
+
 function parseRestriction(
   text: string,
   body: string,
-): { message: string; liftAt?: string } | null {
-  const lower = text.toLowerCase();
+  url: string,
+  now: Date,
+): { reason: AccountDisabledReason; message: string; liftAt?: string } | null {
+  const lowerText = text.toLowerCase();
+  const bodySample = body.slice(0, 200_000).toLowerCase();
+  const combined = `${lowerText} ${bodySample}`;
+  const path = safePath(url).toLowerCase();
+
+  let reason: AccountDisabledReason | null = null;
+  let defaultMessage = "LinkedIn temporarily restricted this account";
+
   if (
-    !/temporarily restricted|restriction will be lifted|rehab[-_ ]?challenge|unusually high volume/.test(
-      `${lower} ${body.slice(0, 200000).toLowerCase()}`,
+    /account (?:has been |is |was )?disabled|permanently restricted|cuenta (?:ha sido |está |esta )?deshabilitada|restringida permanentemente/.test(
+      lowerText,
+    ) ||
+    /\/checkpoint\/disabled\b/.test(path)
+  ) {
+    reason = "account_disabled";
+    defaultMessage = "LinkedIn disabled this account";
+  } else if (
+    /account (?:has been |is |was )?suspended|cuenta (?:ha sido |está |esta )?suspendida/.test(
+      lowerText,
     )
   ) {
-    return null;
+    reason = "account_suspended";
+    defaultMessage = "LinkedIn suspended this account";
+  } else if (
+    /account (?:has been |is )?hibernated|cuenta (?:está |esta )?hibernada/.test(lowerText)
+  ) {
+    reason = "account_hibernated";
+    defaultMessage = "LinkedIn account is hibernated";
+  } else if (
+    /account (?:has been |is |was )?locked|we(?:'| ha)ve locked your account|cuenta (?:ha sido |está |esta )?bloqueada/.test(
+      lowerText,
+    )
+  ) {
+    reason = "account_locked";
+    defaultMessage = "LinkedIn locked this account";
+  } else if (
+    /temporarily restricted|restriction will be lifted|rehab[-_ ]?challenge|rehabrestrictionchallenge|unusually high volume|account (?:has been |is )?restricted|restringida temporalmente|cuenta (?:ha sido |está |esta )?restringida/.test(
+      combined,
+    ) ||
+    /\/checkpoint\/(?:rm|rp|restricted)\b|\/account-restricted\b/.test(path)
+  ) {
+    reason = "temporarily_restricted";
+    defaultMessage = "LinkedIn temporarily restricted this account";
   }
-  const dateMatch =
-    /restriction will be lifted on ([A-Z][a-z]+ \d{1,2}, \d{4} \d{1,2}:\d{2} [AP]M(?: [A-Z]{2,4})?)/i.exec(
+
+  if (!reason) return null;
+
+  const liftAt = extractLiftAt(text, body, now);
+  const message = liftAt
+    ? `${defaultMessage}; next evaluation scheduled for ${liftAt}`
+    : defaultMessage;
+  return { reason, message, ...(liftAt ? { liftAt } : {}) };
+}
+
+function extractLiftAt(text: string, body: string, now: Date): string | undefined {
+  // 1. Absolute English dates ("restriction will be lifted on Dec 24, 2026 12:26 AM UTC", etc.)
+  const absMatch =
+    /(?:restriction will be lifted on|lifted on|available again on|try again (?:on|after)|restricted until|locked until|until)\s+([A-Z][a-z]{2,8}\s+\d{1,2},?\s+\d{4}(?:,|\s+at)?\s+\d{1,2}:\d{2}\s*[AP]M(?:\s+[A-Z]{2,4})?)/i.exec(
       text,
     );
-  const rawDate = dateMatch?.[1] ?? "";
-  const liftAt = rawDate ? parseEnglishDate(rawDate) : undefined;
-  const message = rawDate
-    ? `LinkedIn temporarily restricted this account; restriction lifts on ${rawDate}`
-    : "LinkedIn temporarily restricted this account";
-  return { message, ...(liftAt ? { liftAt } : {}) };
+  if (absMatch?.[1]) {
+    const parsed = parseEnglishDate(absMatch[1]);
+    if (parsed) return parsed;
+  }
+
+  // 2. Relative durations ("try again in 24 hours", "wait 30 minutes", "intenta de nuevo en 2 horas")
+  const relEn =
+    /(?:try again in|wait|lifted in|available in|unlocks? in)\s+(\d{1,4})\s+(minute|minutes|min|mins|hour|hours|hr|hrs|day|days)\b/i.exec(
+      text,
+    );
+  const relEs =
+    /(?:intenta(?:lo)? de nuevo en|espera|disponible en)\s+(\d{1,4})\s+(minuto|minutos|hora|horas|d[ií]a|d[ií]as)\b/i.exec(
+      text,
+    );
+  const rel = relEn ?? relEs;
+  if (rel?.[1] && rel[2]) {
+    const amount = Number(rel[1]);
+    const unit = rel[2].toLowerCase();
+    if (Number.isFinite(amount) && amount > 0) {
+      let ms = 0;
+      if (unit.startsWith("min")) ms = amount * 60 * 1000;
+      else if (unit.startsWith("h")) ms = amount * 60 * 60 * 1000;
+      else if (unit.startsWith("d")) ms = amount * 24 * 60 * 60 * 1000;
+      if (ms > 0) {
+        return new Date(now.getTime() + ms).toISOString();
+      }
+    }
+  }
+
+  // 3. Structured epoch-ms or ISO timestamps embedded in checkpoint JSON payloads
+  const jsonEpoch =
+    /"(?:restrictionEndTime|liftAt|unlockTime|rehabEndTime|cooldownUntil)"\s*:\s*(\d{13})\b/.exec(
+      body.slice(0, 200_000),
+    );
+  if (jsonEpoch?.[1]) {
+    const ms = Number(jsonEpoch[1]);
+    if (Number.isFinite(ms) && ms > now.getTime()) {
+      return new Date(ms).toISOString();
+    }
+  }
+  const jsonIso =
+    /"(?:restrictionEndTime|liftAt|unlockTime|rehabEndTime|cooldownUntil)"\s*:\s*"(\d{4}-\d{2}-\d{2}T[^"]+)"/.exec(
+      body.slice(0, 200_000),
+    );
+  if (jsonIso?.[1]) {
+    const parsed = Date.parse(jsonIso[1]);
+    if (Number.isFinite(parsed) && parsed > now.getTime()) {
+      return new Date(parsed).toISOString();
+    }
+  }
+
+  return undefined;
 }
 
 function parseEnglishDate(value: string): string | undefined {
+  const normalized = value.trim().replace(/\s+at\s+/i, " ").replace(/,\s+(?=\d{1,2}:\d{2})/, " ");
   const m =
-    /^([A-Z][a-z]+) (\d{1,2}), (\d{4}) (\d{1,2}):(\d{2}) ([AP]M)(?: ([A-Z]{2,4}))?$/.exec(
-      value.trim(),
+    /^([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})\s+(\d{1,2}):(\d{2})\s*([AP]M)(?:\s+([A-Z]{2,4}))?$/i.exec(
+      normalized,
     );
   if (!m) {
-    const parsed = Date.parse(value);
+    const parsed = Date.parse(normalized);
     return Number.isFinite(parsed) ? new Date(parsed).toISOString() : undefined;
   }
   const months: Record<string, number> = {
+    jan: 0,
     january: 0,
+    feb: 1,
     february: 1,
+    mar: 2,
     march: 2,
+    apr: 3,
     april: 3,
     may: 4,
+    jun: 5,
     june: 5,
+    jul: 6,
     july: 6,
+    aug: 7,
     august: 7,
+    sep: 8,
+    sept: 8,
     september: 8,
+    oct: 9,
     october: 9,
+    nov: 10,
     november: 10,
+    dec: 11,
     december: 11,
   };
   const month = months[(m[1] ?? "").toLowerCase()];
@@ -944,7 +1120,7 @@ function parseEnglishDate(value: string): string | undefined {
   };
   const offset = offsets[tz];
   if (offset === undefined) {
-    const fallback = Date.parse(value);
+    const fallback = Date.parse(normalized);
     return Number.isFinite(fallback) ? new Date(fallback).toISOString() : undefined;
   }
   const utc = Date.UTC(year, month, day, hour, minute) - offset * 60 * 60 * 1000;

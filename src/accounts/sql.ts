@@ -6,6 +6,7 @@ import type { AccountStore } from "./store.js";
 import type {
   AccountRecord,
   CreateAccountInput,
+  DisabledStateRecord,
   MailCredentialsRecord,
   PendingChallengeRecord,
   RefreshMark,
@@ -28,6 +29,8 @@ interface AccountRow {
   pending_challenge_type: string | null;
   pending_challenge_expires_at: string | null;
   cooldown_until: string | null;
+  disabled_reason: string | null;
+  next_eval_at: string | null;
   mail_provider: string | null;
   mail_email: string | null;
   mail_host: string | null;
@@ -53,6 +56,8 @@ const SELECT_ACCOUNTS_SQL = `
     a.pending_challenge_type,
     a.pending_challenge_expires_at,
     a.cooldown_until,
+    a.disabled_reason,
+    a.next_eval_at,
     mc.provider AS mail_provider,
     mc.email AS mail_email,
     mc.host AS mail_host,
@@ -126,6 +131,8 @@ function fromRow(row: AccountRow): AccountRecord {
       ? { pendingChallengeExpiresAt: row.pending_challenge_expires_at }
       : {}),
     ...(row.cooldown_until !== null ? { cooldownUntil: row.cooldown_until } : {}),
+    ...(row.disabled_reason !== null ? { disabledReason: row.disabled_reason } : {}),
+    ...(row.next_eval_at !== null ? { nextEvalAt: row.next_eval_at } : {}),
     ...(mail ? { mail } : {}),
   };
 }
@@ -376,11 +383,41 @@ export class SqlAccountStore implements AccountStore {
   async setCooldown(id: string, until: string | null, now: string): Promise<void> {
     try {
       await this.db
-        .prepare("UPDATE accounts SET cooldown_until = ?, updated_at = ? WHERE id = ?")
-        .bind(until, now, id)
+        .prepare(
+          "UPDATE accounts SET cooldown_until = ?, next_eval_at = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(until, until, now, id)
         .run();
     } catch {
       throw new NaviError("account_store_error", "could not store the account cooldown", 500);
+    }
+  }
+
+  async setDisabledState(
+    id: string,
+    state: DisabledStateRecord | null,
+    now: string,
+  ): Promise<void> {
+    try {
+      await this.db
+        .prepare(
+          `UPDATE accounts
+              SET disabled_reason = ?,
+                  next_eval_at = ?,
+                  cooldown_until = ?,
+                  updated_at = ?
+            WHERE id = ?`,
+        )
+        .bind(
+          state ? state.reason : null,
+          state ? state.nextEvalAt : null,
+          state ? state.nextEvalAt : null,
+          now,
+          id,
+        )
+        .run();
+    } catch {
+      throw new NaviError("account_store_error", "could not store the account disabled state", 500);
     }
   }
 

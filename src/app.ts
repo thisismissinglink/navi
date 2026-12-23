@@ -280,9 +280,11 @@ export function createApp(deps: AppDeps): NaviApp {
               Boolean(account.pendingChallengeEnc) &&
               (!account.pendingChallengeExpiresAt || account.pendingChallengeExpiresAt > nowIso),
           ).length,
-          in_cooldown: accounts.filter(
-            (account) => Boolean(account.cooldownUntil && account.cooldownUntil > nowIso),
-          ).length,
+          disabled: accounts.filter((account) => Boolean(account.disabledReason)).length,
+          in_cooldown: accounts.filter((account) => {
+            const until = account.nextEvalAt ?? account.cooldownUntil;
+            return Boolean(until && until > nowIso);
+          }).length,
         },
         sessions: { valid: sessions.length },
       });

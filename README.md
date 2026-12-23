@@ -76,7 +76,9 @@ CREATE TABLE accounts (
   pending_challenge_enc TEXT,
   pending_challenge_type TEXT,
   pending_challenge_expires_at TEXT,
-  cooldown_until TEXT
+  cooldown_until TEXT,
+  disabled_reason TEXT,
+  next_eval_at TEXT
 );
 
 CREATE INDEX accounts_enabled ON accounts(enabled);
@@ -263,7 +265,7 @@ curl -X PATCH "$NAVI_BASE_URL/sessions/acct-01" \
 
 `navi` exposes a Web Standard `fetch` handler and a `scheduled` event handler; it has no runtime-specific packages.
 
-1. Create a SQLite-compatible database and apply [`migrations/`](./migrations/) in order (`0001_session_versions.sql`, `0002_accounts.sql`, `0003_challenges.sql`, `0004_credentials_tables.sql`). The session table is safe to apply over an existing `link` pool store.
+1. Create a SQLite-compatible database and apply [`migrations/`](./migrations/) in order (`0001_session_versions.sql`, `0002_accounts.sql`, `0003_challenges.sql`, `0004_credentials_tables.sql`, `0005_account_disabled.sql`). The session table is safe to apply over an existing `link` pool store.
 2. Bind the database as `DB`. The binding must implement `prepare().bind()/.first()/.all()/.run()` and `batch()` (see [`src/db/types.ts`](./src/db/types.ts)).
 3. Set secrets:
    - `NAVI_ADMIN_TOKEN` — bearer token for the admin API;

@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-22
+
+### Added
+
+- **Normalized 4-table credential schema** (`migrations/0004_credentials_tables.sql`): separates LinkedIn login/TOTP secrets (`linkedin_credentials`) and mail provider secrets (`mail_credentials`) into dedicated 1:1 tables alongside `accounts` and `session_versions`.
+- **Automatic email PIN challenge resolution** (`src/mail/`, `src/provision.ts`): supports encrypted mail credentials with server presets (`gmail`, `outlook`, `fastmail`, `yahoo`, `icloud`, `zoho`, `jmap`, `http`). REST/JMAP/HTTP providers run natively over `fetch`, while IMAP-over-TLS (`:993`) accepts an optional runtime-injected `openSocket` (`TlsSocketOpener`). On email challenges during refresh, `navi` polls for the 6-digit verification code and submits it automatically, falling back gracefully to persisted manual challenge resolution on failure or timeout.
+- **Canonical admin refresh & mail endpoints** (`src/app.ts`):
+  - `POST /admin/refresh/all` and `POST /admin/refresh/{id}` (keeping `POST /admin/refresh-all` and `POST /accounts/{id}/refresh` as backward-compatible aliases).
+  - Optional `mail` configuration on `POST /accounts` and `PATCH /accounts/{id}` (`mail: null` clears credentials).
+  - Dedicated `PUT /accounts/{id}/mail` and `DELETE /accounts/{id}/mail` routes.
+  - `with_mail` counter under `accounts` in `GET /status`.
+
 ## [1.1.0] - 2026-12-22
 
 ### Added
@@ -34,5 +46,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Deployment assets**: migration files for session versions and accounts, local deployment configuration, and CI typecheck workflow.
 - **Project documentation and artwork**: README with architecture, API examples, security notes, limitations, and a custom `navi` icon.
 
+[1.2.0]: https://github.com/thisismissinglink/navi/releases/tag/v1.2.0
 [1.1.0]: https://github.com/thisismissinglink/navi/releases/tag/v1.1.0
 [1.0.0]: https://github.com/thisismissinglink/navi/releases/tag/v1.0.0

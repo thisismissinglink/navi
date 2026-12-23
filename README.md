@@ -5,7 +5,7 @@
 
   <p>
     <a href="https://github.com/thisismissinglink/navi/actions/workflows/ci.yml"><img src="https://github.com/thisismissinglink/navi/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-    <a href="https://github.com/thisismissinglink/navi/releases/tag/v1.0.0"><img src="https://img.shields.io/github/v/release/thisismissinglink/navi?color=6366F1&label=release" alt="Release" /></a>
+    <a href="https://github.com/thisismissinglink/navi/releases/tag/v1.2.0"><img src="https://img.shields.io/github/v/release/thisismissinglink/navi?color=6366F1&label=release" alt="Release" /></a>
     <img src="https://img.shields.io/badge/TypeScript-100%25-3178C6?logo=typescript&logoColor=white" alt="TypeScript 100%" />
     <img src="https://img.shields.io/badge/dependencies-0-10B981" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/runtime-Edge%20Fetch-0EA5E9" alt="Edge Fetch runtime" />
@@ -20,7 +20,8 @@
 - **Browserless credential login** — talks to LinkedIn directly with the mobile UAS flow, validates the resulting cookies against `/voyager/api/me`, and publishes only sessions LinkedIn accepts.
 - **Single writer, versioned pool** — `navi` is the only project that writes `session_versions`; `link` keeps reading the same store and picks up rotated sessions on its next pool sync.
 - **Failed logins never erase a working session** — a checkpoint, CAPTCHA, MFA prompt, rejected password, or invalid cookie leaves the previous valid version untouched.
-- **Credentials encrypted at rest** — LinkedIn passwords are stored as AES-256-GCM ciphertext (`v1.<iv-b64>.<ciphertext-b64>`) with an account-bound AAD; the key lives only in the `NAVI_CREDENTIAL_KEY` secret.
+- **Credentials encrypted at rest** — LinkedIn passwords, optional TOTP secrets, and mail credentials are stored as AES-256-GCM ciphertext (`v1.<iv-b64>.<ciphertext-b64>`) with per-account, domain-separated AAD; the key lives only in the `NAVI_CREDENTIAL_KEY` secret.
+- **Automatic challenge resolution** — validates the existing session before relogin, solves TOTP checkpoints when configured, and automatically polls configured mail providers (`gmail`, `outlook`, `fastmail`, `yahoo`, `icloud`, `zoho`, `jmap`, `http`) for email PIN challenges before falling back to manual resolution.
 - **Zero runtime dependencies** — built on Web Standard APIs (`fetch`, `Request`, `Response`, `crypto.subtle`), with a minimal structural SQL contract instead of driver packages.
 - **Two ways to renew** — an authenticated admin API for on-demand refreshes and a `scheduled` handler that sweeps enabled accounts on a cron (`0 */6 * * *` by default).
 - **Metadata-only admin surface** — accounts and sessions return status metadata, never passwords, cookies, or tokens.
@@ -50,6 +51,13 @@ link session pool
 
 ## Data model
 
+`navi` stores state across 4 SQLite-compatible tables:
+
+1. **`accounts`** — account metadata, runtime status, pending encrypted challenges, and restriction cooldowns (`0002_accounts.sql`, `0003_challenges.sql`).
+2. **`linkedin_credentials`** — 1:1 table storing encrypted LinkedIn login (`password_enc`) and optional encrypted TOTP secret (`totp_secret_enc`) (`0004_credentials_tables.sql`).
+3. **`mail_credentials`** — 1:1 table storing mail provider metadata (`provider`, `email`, `host`, `port`) and encrypted authentication secret (`auth_enc`) for automatic email PIN resolution (`0004_credentials_tables.sql`).
+4. **`session_versions`** — shared versioned session pool read by `link` (`0001_session_versions.sql`).
+
 ### Account catalog (`accounts`)
 
 ```sql
@@ -63,15 +71,64 @@ CREATE TABLE accounts (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   last_refresh_at TEXT,
-  last_error TEXT
+  last_error TEXT,
+  totp_secret_enc TEXT,
+  pending_challenge_enc TEXT,
+  pending_challenge_type TEXT,
+  pending_challenge_expires_at TEXT,
+  cooldown_until TEXT
 );
 
 CREATE INDEX accounts_enabled ON accounts(enabled);
 ```
 
 - `id` maps directly to `session_id` in the shared session pool. Pass an existing id such as `acct-clysnelzum-01` when registering an account to rotate that pool entry in place; otherwise an `acct_<16 hex>` id is generated.
-- `password_enc` uses a random 12-byte IV per write and the account id as AES-GCM associated data.
 - `last_error` stores a short sanitized `code: message` string, never raw upstream response bodies.
+
+### LinkedIn credentials (`linkedin_credentials`)
+
+```sql
+CREATE TABLE linkedin_credentials (
+  account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  username TEXT NOT NULL UNIQUE,
+  password_enc TEXT NOT NULL,      -- AAD: navi.account.v1:<account_id>
+  totp_secret_enc TEXT,            -- AAD: navi.totp.v1:<account_id>
+  updated_at TEXT NOT NULL
+);
+```
+
+### Mail credentials (`mail_credentials`)
+
+```sql
+CREATE TABLE mail_credentials (
+  account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL,
+  email TEXT NOT NULL,
+  host TEXT NOT NULL,
+  port INTEGER NOT NULL,
+  auth_enc TEXT NOT NULL,          -- AAD: navi.mail.v1:<account_id>
+  updated_at TEXT NOT NULL
+);
+```
+
+All secret blobs use a random 12-byte IV per write with AES-256-GCM and domain-separated associated data bound to `account_id`.
+
+### Mail providers & server presets
+
+| Provider | Default host | Default port | Default protocol | Notes |
+| --- | --- | --- | --- | --- |
+| `gmail` | `imap.gmail.com` | `993` | `gmail-rest` | REST over `fetch` (`gmail.googleapis.com`), optional IMAP fallback |
+| `outlook` | `outlook.office365.com` | `993` | `graph-rest` | REST over `fetch` (`graph.microsoft.com`), optional IMAP fallback |
+| `fastmail` | `imap.fastmail.com` | `993` | `jmap` | JMAP over `fetch` with `token` (`api.fastmail.com`), IMAP with `password` |
+| `yahoo` | `imap.mail.yahoo.com` | `993` | `imap` | Requires runtime-injected `openSocket` (`TlsSocketOpener`) |
+| `icloud` | `imap.mail.me.com` | `993` | `imap` | Requires runtime-injected `openSocket` (`TlsSocketOpener`) |
+| `zoho` | `imap.zoho.com` | `993` | `imap` | Requires runtime-injected `openSocket` (`TlsSocketOpener`) |
+| `jmap` | `localhost` | `443` | `jmap` | Custom HTTPS `session_url` over `fetch` |
+| `http` | `localhost` | `443` | `http` | Custom HTTPS inbox `url` over `fetch` |
+
+On an email PIN challenge during refresh, `navi` polls the configured provider for a 6-digit verification code sent after login started (4 attempts, 3.5 s apart). If a code arrives, it is submitted immediately; if not (or if mail fetch fails), the challenge is saved encrypted so it can be resolved manually via `POST /accounts/{id}/challenge`.
+
+HTTP, JMAP, Gmail REST, and Graph REST providers run natively over Web Standard `fetch` everywhere. To enable IMAP-over-TLS (`:993`) in a given runtime, inject an optional `openSocket` (`TlsSocketOpener`) via `Env` or `buildRuntime(env, { openSocket })`.
 
 ### Session pool (`session_versions`)
 
@@ -120,14 +177,18 @@ All routes except `GET /healthz` require `Authorization: Bearer <NAVI_ADMIN_TOKE
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/healthz` | Liveness check |
-| `GET` | `/status` | Account and valid-session counts |
+| `GET` | `/status` | Account (`total`, `enabled`, `with_totp`, `with_mail`, `pending_challenges`, `in_cooldown`) and valid-session counts |
 | `GET` | `/accounts` | List accounts (metadata only) |
-| `POST` | `/accounts` | Store an account and encrypt its password (`201`) |
+| `POST` | `/accounts` | Store an account and encrypt password, optional `totp_secret`, and optional `mail` (`201`) |
 | `GET` | `/accounts/{id}` | Account metadata |
-| `PATCH` | `/accounts/{id}` | Change username, password, proxy, user agent, or enabled |
+| `PATCH` | `/accounts/{id}` | Change username, password, `totp_secret`, `mail` (`null` clears), proxy, user agent, or enabled |
 | `DELETE` | `/accounts/{id}` | Remove an account from the catalog (published session remains) |
-| `POST` | `/accounts/{id}/refresh` | Log in, validate, and publish immediately |
-| `POST` | `/admin/refresh-all` | Sweep every enabled account |
+| `PUT` | `/accounts/{id}/mail` | Set or update encrypted mail credentials for automatic email PIN resolution |
+| `DELETE` | `/accounts/{id}/mail` | Remove mail credentials for an account |
+| `POST` | `/accounts/{id}/challenge` | Submit or poll a pending sign-in challenge (`{ code?, poll? }`) |
+| `DELETE` | `/accounts/{id}/challenge` | Clear a pending challenge and cooldown |
+| `POST` | `/admin/refresh/{id}` | Validate and refresh one account (`{ force? }`; `202` on challenge). Alias: `POST /accounts/{id}/refresh` |
+| `POST` | `/admin/refresh/all` | Sweep every enabled account (`{ force? }`). Alias: `POST /admin/refresh-all` |
 | `GET` | `/sessions?valid=true` | Session version metadata (no payloads) |
 | `POST` | `/sessions/{id}/valid` | Enable/disable the latest version of a session |
 
@@ -149,7 +210,7 @@ curl -X POST "$NAVI_BASE_URL/accounts" \
 ### Provision now
 
 ```sh
-curl -X POST "$NAVI_BASE_URL/accounts/acct-01/refresh" \
+curl -X POST "$NAVI_BASE_URL/admin/refresh/acct-01" \
   -H "Authorization: Bearer $NAVI_ADMIN_TOKEN"
 ```
 
@@ -185,7 +246,7 @@ curl -X POST "$NAVI_BASE_URL/sessions/acct-01/valid" \
 
 `navi` exposes a Web Standard `fetch` handler and a `scheduled` event handler; it has no runtime-specific packages.
 
-1. Create a SQLite-compatible database and apply [`migrations/`](./migrations/) in order (`0001_session_versions.sql`, then `0002_accounts.sql`). The session table is safe to apply over an existing `link` pool store.
+1. Create a SQLite-compatible database and apply [`migrations/`](./migrations/) in order (`0001_session_versions.sql`, `0002_accounts.sql`, `0003_challenges.sql`, `0004_credentials_tables.sql`). The session table is safe to apply over an existing `link` pool store.
 2. Bind the database as `DB`. The binding must implement `prepare().bind()/.first()/.all()/.run()` and `batch()` (see [`src/db/types.ts`](./src/db/types.ts)).
 3. Set secrets:
    - `NAVI_ADMIN_TOKEN` — bearer token for the admin API;

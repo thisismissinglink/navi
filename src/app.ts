@@ -1,8 +1,12 @@
 import type { AccountStore } from "./accounts/store.js";
 import { newAccountId } from "./accounts/id.js";
 import { type AccountRecord, toPublicAccount, type UpdateAccountPatch } from "./accounts/types.js";
-import { accountAad, encryptSecret, mailAad, totpAad } from "./crypto.js";
-import { parseMailCredentialsInput } from "./mail/index.js";
+import { accountAad, decryptSecret, encryptSecret, mailAad, totpAad } from "./crypto.js";
+import {
+  createMailProvider,
+  type MailAuthSecret,
+  parseMailCredentialsInput,
+} from "./mail/index.js";
 import { NaviError, toPublicError } from "./navi-error.js";
 import type { ProvisionDeps } from "./provision.js";
 import {
@@ -276,6 +280,49 @@ export function createApp(deps: AppDeps): NaviApp {
           return json(200, { cleared: true, id: challengePath });
         }
         throw new NaviError("not_found", "route not found", 404);
+      }
+
+      const mailTestPath = idFromPath(path, /^\/accounts\/([^/]+)\/mail\/test$/);
+      if (mailTestPath) {
+        if (method !== "POST") {
+          throw new NaviError("not_found", "route not found", 404);
+        }
+        const existing = await deps.accounts.get(mailTestPath);
+        if (!existing) throw new NaviError("account_not_found", "account not found", 404);
+        if (!existing.mail) {
+          throw new NaviError("mail_not_configured", "account has no mail credentials", 409);
+        }
+        const body = await readJson(request);
+        const sinceDays =
+          typeof body.since_days === "number" &&
+          Number.isFinite(body.since_days) &&
+          body.since_days > 0 &&
+          body.since_days <= 365
+            ? body.since_days
+            : 1;
+        const auth = JSON.parse(
+          await decryptSecret(deps.key, existing.mail.authEnc, mailAad(existing.id)),
+        ) as MailAuthSecret;
+        const provider = createMailProvider(
+          {
+            provider: existing.mail.provider,
+            email: existing.mail.email,
+            host: existing.mail.host,
+            port: existing.mail.port,
+            auth,
+          },
+          deps.openSocket,
+        );
+        const now = deps.now?.() ?? new Date();
+        const since = new Date(now.getTime() - sinceDays * 24 * 60 * 60 * 1000);
+        const code = await provider.fetchLatestCode({ to: existing.mail.email, since });
+        return json(200, {
+          ok: true,
+          provider: provider.provider,
+          email: existing.mail.email,
+          code_found: code !== null,
+          ...(code ? { code_length: code.length } : {}),
+        });
       }
 
       const mailPath = idFromPath(path, /^\/accounts\/([^/]+)\/mail$/);

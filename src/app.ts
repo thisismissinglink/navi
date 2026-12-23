@@ -282,51 +282,46 @@ export function createApp(deps: AppDeps): NaviApp {
         throw new NaviError("not_found", "route not found", 404);
       }
 
-      const mailTestPath = idFromPath(path, /^\/accounts\/([^/]+)\/mail\/test$/);
-      if (mailTestPath) {
-        if (method !== "POST") {
-          throw new NaviError("not_found", "route not found", 404);
-        }
-        const existing = await deps.accounts.get(mailTestPath);
-        if (!existing) throw new NaviError("account_not_found", "account not found", 404);
-        if (!existing.mail) {
-          throw new NaviError("mail_not_configured", "account has no mail credentials", 409);
-        }
-        const body = await readJson(request);
-        const sinceDays =
-          typeof body.since_days === "number" &&
-          Number.isFinite(body.since_days) &&
-          body.since_days > 0 &&
-          body.since_days <= 365
-            ? body.since_days
-            : 1;
-        const auth = JSON.parse(
-          await decryptSecret(deps.key, existing.mail.authEnc, mailAad(existing.id)),
-        ) as MailAuthSecret;
-        const provider = createMailProvider(
-          {
+      const mailPath = idFromPath(path, /^\/accounts\/([^/]+)\/mail$/);
+      if (mailPath) {
+        if (method === "GET") {
+          const existing = await deps.accounts.get(mailPath);
+          if (!existing) throw new NaviError("account_not_found", "account not found", 404);
+          if (!existing.mail) {
+            throw new NaviError("mail_not_configured", "account has no mail credentials", 404);
+          }
+          const mailMeta = {
             provider: existing.mail.provider,
             email: existing.mail.email,
             host: existing.mail.host,
             port: existing.mail.port,
-            auth,
-          },
-          deps.openSocket,
-        );
-        const now = deps.now?.() ?? new Date();
-        const since = new Date(now.getTime() - sinceDays * 24 * 60 * 60 * 1000);
-        const code = await provider.fetchLatestCode({ to: existing.mail.email, since });
-        return json(200, {
-          ok: true,
-          provider: provider.provider,
-          email: existing.mail.email,
-          code_found: code !== null,
-          ...(code ? { code_length: code.length } : {}),
-        });
-      }
-
-      const mailPath = idFromPath(path, /^\/accounts\/([^/]+)\/mail$/);
-      if (mailPath) {
+          };
+          const verify = url.searchParams.get("verify")?.trim().toLowerCase();
+          if (verify !== "true" && verify !== "1") {
+            return json(200, { mail: mailMeta });
+          }
+          const rawDays = Number(url.searchParams.get("since_days") ?? "1");
+          const sinceDays =
+            Number.isFinite(rawDays) && rawDays > 0 && rawDays <= 365 ? rawDays : 1;
+          const auth = JSON.parse(
+            await decryptSecret(deps.key, existing.mail.authEnc, mailAad(existing.id)),
+          ) as MailAuthSecret;
+          const provider = createMailProvider(
+            { ...mailMeta, auth },
+            deps.openSocket,
+          );
+          const now = deps.now?.() ?? new Date();
+          const since = new Date(now.getTime() - sinceDays * 24 * 60 * 60 * 1000);
+          const code = await provider.fetchLatestCode({ to: mailMeta.email, since });
+          return json(200, {
+            mail: mailMeta,
+            verification: {
+              ok: true,
+              code_found: code !== null,
+              ...(code ? { code_length: code.length } : {}),
+            },
+          });
+        }
         if (method === "PUT") {
           const existing = await deps.accounts.get(mailPath);
           if (!existing) throw new NaviError("account_not_found", "account not found", 404);
@@ -346,17 +341,6 @@ export function createApp(deps: AppDeps): NaviApp {
           return json(200, { deleted: true, id: mailPath });
         }
         throw new NaviError("not_found", "route not found", 404);
-      }
-
-      const refreshPath = idFromPath(path, /^\/accounts\/([^/]+)\/refresh$/);
-      if (refreshPath) {
-        if (method !== "POST") {
-          throw new NaviError("not_found", "route not found", 404);
-        }
-        const body = await readJson(request);
-        const force = optionalBoolean(body, "force") ?? false;
-        const result = await refreshAccountById(deps, refreshPath, { force });
-        return json(result.status === "challenge" ? 202 : 200, { result });
       }
 
       const accountPath = idFromPath(path, /^\/accounts\/([^/]+)$/);
@@ -416,7 +400,7 @@ export function createApp(deps: AppDeps): NaviApp {
         }
       }
 
-      if (method === "POST" && (path === "/admin/refresh/all" || path === "/admin/refresh-all")) {
+      if (method === "POST" && path === "/admin/refresh/all") {
         const body = await readJson(request);
         const force = optionalBoolean(body, "force") ?? false;
         const summary = await refreshAllAccounts(deps, { force });

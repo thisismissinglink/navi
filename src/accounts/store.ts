@@ -1,6 +1,7 @@
 import type {
   AccountRecord,
   CreateAccountInput,
+  MailCredentialsRecord,
   PendingChallengeRecord,
   RefreshMark,
   UpdateAccountPatch,
@@ -19,4 +20,9 @@ export interface AccountStore {
     now: string,
   ): Promise<void>;
   setCooldown(id: string, until: string | null, now: string): Promise<void>;
+  setMailCredentials(
+    id: string,
+    mail: Omit<MailCredentialsRecord, "updatedAt"> | null,
+    now: string,
+  ): Promise<void>;
 }

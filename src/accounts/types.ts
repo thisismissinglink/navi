@@ -1,3 +1,21 @@
+import type { MailProviderId } from "../mail/contracts.js";
+
+export interface MailCredentialsRecord {
+  provider: MailProviderId;
+  email: string;
+  host: string;
+  port: number;
+  authEnc: string;
+  updatedAt: string;
+}
+
+export interface PublicMailCredentials {
+  provider: MailProviderId;
+  email: string;
+  host: string;
+  port: number;
+}
+
 export interface AccountRecord {
   id: string;
   username: string;
@@ -14,6 +32,7 @@ export interface AccountRecord {
   pendingChallengeType?: string;
   pendingChallengeExpiresAt?: string;
   cooldownUntil?: string;
+  mail?: MailCredentialsRecord;
 }
 
 export interface PendingChallengeRecord {
@@ -22,7 +41,7 @@ export interface PendingChallengeRecord {
   expiresAt: string;
 }
 
-/** Account shape returned by the API. Never contains password/TOTP material. */
+/** Account shape returned by the API. Never contains password/TOTP/mail auth material. */
 export interface PublicAccount {
   id: string;
   username: string;
@@ -34,6 +53,8 @@ export interface PublicAccount {
   last_refresh_at?: string;
   last_error?: string;
   has_totp: boolean;
+  has_mail: boolean;
+  mail?: PublicMailCredentials;
   pending_challenge?: {
     type: string;
     expires_at: string;
@@ -49,6 +70,7 @@ export interface CreateAccountInput {
   userAgent?: string;
   enabled?: boolean;
   totpSecretEnc?: string;
+  mail?: Omit<MailCredentialsRecord, "updatedAt">;
 }
 
 export interface UpdateAccountPatch {
@@ -58,6 +80,7 @@ export interface UpdateAccountPatch {
   userAgent?: string | null;
   enabled?: boolean;
   totpSecretEnc?: string | null;
+  mail?: Omit<MailCredentialsRecord, "updatedAt"> | null;
 }
 
 export interface RefreshMark {
@@ -77,6 +100,17 @@ export function toPublicAccount(account: AccountRecord): PublicAccount {
     ...(account.lastRefreshAt ? { last_refresh_at: account.lastRefreshAt } : {}),
     ...(account.lastError ? { last_error: account.lastError } : {}),
     has_totp: Boolean(account.totpSecretEnc),
+    has_mail: Boolean(account.mail),
+    ...(account.mail
+      ? {
+          mail: {
+            provider: account.mail.provider,
+            email: account.mail.email,
+            host: account.mail.host,
+            port: account.mail.port,
+          },
+        }
+      : {}),
     ...(account.pendingChallengeType && account.pendingChallengeExpiresAt
       ? {
           pending_challenge: {

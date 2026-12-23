@@ -74,6 +74,10 @@ export function challengeAad(accountId: string): string {
   return `navi.challenge.v1:${accountId}`;
 }
 
+export function mailAad(accountId: string): string {
+  return `navi.mail.v1:${accountId}`;
+}
+
 /** Returns `v1.<iv-b64>.<ciphertext+tag-b64>`. */
 export async function encryptSecret(
   key: CryptoKey,

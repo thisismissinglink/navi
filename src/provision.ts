@@ -1,6 +1,19 @@
-import { accountAad, challengeAad, decryptSecret, encryptSecret, totpAad } from "./crypto.js";
+import {
+  accountAad,
+  challengeAad,
+  decryptSecret,
+  encryptSecret,
+  mailAad,
+  totpAad,
+} from "./crypto.js";
 import type { AccountRecord } from "./accounts/types.js";
 import type { AccountStore } from "./accounts/store.js";
+import {
+  type MailAuthSecret,
+  type MailCredentials,
+  pollEmailCode,
+  type TlsSocketOpener,
+} from "./mail/index.js";
 import { NaviError, toNaviError, toStoredError } from "./navi-error.js";
 import type { PublishResult, Session } from "./sessions/types.js";
 import type { SqlSessionStore } from "./sessions/sql.js";
@@ -22,6 +35,7 @@ export interface ProvisionDeps {
   authenticator: LinkedInAuthenticator;
   key: CryptoKey;
   now?: () => Date;
+  openSocket?: TlsSocketOpener;
 }
 
 export interface ValidationSummary {
@@ -229,7 +243,8 @@ export async function refreshAccount(
   let flow: AuthFlowResult;
   try {
     const password = await decryptSecret(deps.key, account.passwordEnc, accountAad(account.id));
-    const authOpts: AuthOptions = { now: () => now };
+    const loginStartedAt = nowDate(deps);
+    const authOpts: AuthOptions = { now: () => loginStartedAt };
     if (account.totpSecretEnc) {
       authOpts.totpSecret = await decryptSecret(
         deps.key,
@@ -243,15 +258,50 @@ export async function refreshAccount(
         ...(existing.bscookie ? { bscookie: existing.bscookie } : {}),
       };
     }
-    flow = await deps.authenticator.authenticate(
-      {
-        username: account.username,
-        password,
-        ...(account.proxy ? { proxy: account.proxy } : {}),
-        ...(account.userAgent ? { userAgent: account.userAgent } : {}),
-      },
-      authOpts,
-    );
+    const loginInput = {
+      username: account.username,
+      password,
+      ...(account.proxy ? { proxy: account.proxy } : {}),
+      ...(account.userAgent ? { userAgent: account.userAgent } : {}),
+    };
+    flow = await deps.authenticator.authenticate(loginInput, authOpts);
+
+    if (
+    flow.status === "challenge" &&
+    (flow.challenge.kind === "email" || flow.challenge.kind === "unknown") &&
+    account.mail
+  ) {
+      let code: string | null = null;
+      try {
+        const rawAuth = await decryptSecret(
+          deps.key,
+          account.mail.authEnc,
+          mailAad(account.id),
+        );
+        const auth = JSON.parse(rawAuth) as MailAuthSecret;
+        const mailCreds: MailCredentials = {
+          provider: account.mail.provider,
+          email: account.mail.email,
+          host: account.mail.host,
+          port: account.mail.port,
+          auth,
+        };
+        code = await pollEmailCode(
+          mailCreds,
+          { to: mailCreds.email, since: loginStartedAt },
+          { attempts: 4, delayMs: 3500, openSocket: deps.openSocket },
+        );
+      } catch {
+        // Mail decryption or fetch failed; fall through to save the pending challenge.
+      }
+      if (code) {
+        flow = await deps.authenticator.authenticate(loginInput, {
+          pending: flow.challenge,
+          code,
+          now: () => nowDate(deps),
+        });
+      }
+    }
   } catch (error) {
     if (error instanceof AccountRestrictedError) {
       const until =

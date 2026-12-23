@@ -843,15 +843,15 @@ function challengeMessage(kind: ChallengeKind): string {
     case "2fa":
       return "LinkedIn requires a 2FA code from the authenticator app";
     case "email":
-      return "LinkedIn sent a verification code by email; submit it to /accounts/{id}/checkpoint";
+      return "LinkedIn sent a verification code by email; submit it to /accounts/{id}/challenge";
     case "sms":
-      return "LinkedIn sent a verification code by SMS; submit it to /accounts/{id}/checkpoint";
+      return "LinkedIn sent a verification code by SMS; submit it to /accounts/{id}/challenge";
     case "in_app":
-      return "Approve the sign-in in the LinkedIn mobile app, then poll /accounts/{id}/checkpoint";
+      return "Approve the sign-in in the LinkedIn mobile app, then poll /accounts/{id}/challenge";
     case "captcha":
       return "LinkedIn requires a CAPTCHA; complete verification in a browser or trusted network";
     default:
-      return "LinkedIn requires a verification code; submit it to /accounts/{id}/checkpoint";
+      return "LinkedIn requires a verification code; submit it to /accounts/{id}/challenge";
   }
 }
 

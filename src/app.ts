@@ -1,7 +1,8 @@
 import type { AccountStore } from "./accounts/store.js";
 import { newAccountId } from "./accounts/id.js";
 import { type AccountRecord, toPublicAccount, type UpdateAccountPatch } from "./accounts/types.js";
-import { accountAad, encryptSecret, totpAad } from "./crypto.js";
+import { accountAad, encryptSecret, mailAad, totpAad } from "./crypto.js";
+import { parseMailCredentialsInput } from "./mail/index.js";
 import { NaviError, toPublicError } from "./navi-error.js";
 import type { ProvisionDeps } from "./provision.js";
 import {
@@ -153,6 +154,18 @@ function idFromPath(path: string, pattern: RegExp): string | null {
   return id;
 }
 
+async function encryptMailInput(key: CryptoKey, accountId: string, raw: unknown) {
+  const creds = parseMailCredentialsInput(raw);
+  const authEnc = await encryptSecret(key, JSON.stringify(creds.auth), mailAad(accountId));
+  return {
+    provider: creds.provider,
+    email: creds.email,
+    host: creds.host,
+    port: creds.port,
+    authEnc,
+  };
+}
+
 export function createApp(deps: AppDeps): NaviApp {
   async function handle(request: Request): Promise<Response> {
     try {
@@ -181,6 +194,7 @@ export function createApp(deps: AppDeps): NaviApp {
             total: accounts.length,
             enabled: accounts.filter((account) => account.enabled).length,
             with_totp: accounts.filter((account) => Boolean(account.totpSecretEnc)).length,
+            with_mail: accounts.filter((account) => Boolean(account.mail)).length,
             pending_challenges: accounts.filter(
               (account) =>
                 Boolean(account.pendingChallengeEnc) &&
@@ -224,6 +238,10 @@ export function createApp(deps: AppDeps): NaviApp {
               totpAad(accountId),
             );
           }
+          const mail =
+            body.mail !== undefined && body.mail !== null
+              ? await encryptMailInput(deps.key, accountId, body.mail)
+              : undefined;
           const account = await deps.accounts.create(
             {
               id: accountId,
@@ -232,6 +250,7 @@ export function createApp(deps: AppDeps): NaviApp {
               ...(proxy ? { proxy } : {}),
               ...(userAgent ? { userAgent } : {}),
               ...(totpSecretEnc ? { totpSecretEnc } : {}),
+              ...(mail ? { mail } : {}),
               enabled,
             },
             new Date().toISOString(),
@@ -255,6 +274,29 @@ export function createApp(deps: AppDeps): NaviApp {
         if (method === "DELETE") {
           await clearAccountChallenge(deps, challengePath);
           return json(200, { cleared: true, id: challengePath });
+        }
+        throw new NaviError("not_found", "route not found", 404);
+      }
+
+      const mailPath = idFromPath(path, /^\/accounts\/([^/]+)\/mail$/);
+      if (mailPath) {
+        if (method === "PUT") {
+          const existing = await deps.accounts.get(mailPath);
+          if (!existing) throw new NaviError("account_not_found", "account not found", 404);
+          const body = await readJson(request);
+          const mail = await encryptMailInput(deps.key, mailPath, body);
+          const nowIso = (deps.now?.() ?? new Date()).toISOString();
+          await deps.accounts.setMailCredentials(mailPath, mail, nowIso);
+          const updated = await deps.accounts.get(mailPath);
+          if (!updated) throw new NaviError("account_not_found", "account not found", 404);
+          return json(200, { account: toPublicAccount(updated) });
+        }
+        if (method === "DELETE") {
+          const existing = await deps.accounts.get(mailPath);
+          if (!existing) throw new NaviError("account_not_found", "account not found", 404);
+          const nowIso = (deps.now?.() ?? new Date()).toISOString();
+          await deps.accounts.setMailCredentials(mailPath, null, nowIso);
+          return json(200, { deleted: true, id: mailPath });
         }
         throw new NaviError("not_found", "route not found", 404);
       }
@@ -307,6 +349,11 @@ export function createApp(deps: AppDeps): NaviApp {
           if (userAgent !== undefined) patch.userAgent = userAgent;
           const enabled = optionalBoolean(body, "enabled");
           if (enabled !== undefined) patch.enabled = enabled;
+          if (body.mail === null) {
+            patch.mail = null;
+          } else if (body.mail !== undefined) {
+            patch.mail = await encryptMailInput(deps.key, accountPath, body.mail);
+          }
           const updated = await deps.accounts.update(
             accountPath,
             patch,
@@ -322,11 +369,22 @@ export function createApp(deps: AppDeps): NaviApp {
         }
       }
 
-      if (method === "POST" && path === "/admin/refresh-all") {
+      if (method === "POST" && (path === "/admin/refresh/all" || path === "/admin/refresh-all")) {
         const body = await readJson(request);
         const force = optionalBoolean(body, "force") ?? false;
         const summary = await refreshAllAccounts(deps, { force });
         return json(200, { summary });
+      }
+
+      const adminRefreshPath = idFromPath(path, /^\/admin\/refresh\/([^/]+)$/);
+      if (adminRefreshPath) {
+        if (method !== "POST") {
+          throw new NaviError("not_found", "route not found", 404);
+        }
+        const body = await readJson(request);
+        const force = optionalBoolean(body, "force") ?? false;
+        const result = await refreshAccountById(deps, adminRefreshPath, { force });
+        return json(result.status === "challenge" ? 202 : 200, { result });
       }
 
       if (method === "GET" && path === "/sessions") {

@@ -2,6 +2,7 @@ import { SqlAccountStore } from "./accounts/sql.js";
 import { createApp } from "./app.js";
 import { importCredentialKey } from "./crypto.js";
 import type { Env, ExecutionContextLike, ScheduledEventLike } from "./env.js";
+import type { TlsSocketOpener } from "./mail/contracts.js";
 import { refreshAllAccounts } from "./provision.js";
 import { SqlSessionStore } from "./sessions/sql.js";
 import { FetchHttpTransport } from "./site/fetch-transport.js";
@@ -11,7 +12,14 @@ interface Runtime {
   app: ReturnType<typeof createApp>;
 }
 
-async function buildRuntime(env: Env): Promise<Runtime> {
+export interface BuildRuntimeOptions {
+  openSocket?: TlsSocketOpener;
+}
+
+export async function buildRuntime(
+  env: Env,
+  options: BuildRuntimeOptions = {},
+): Promise<Runtime> {
   if (!env.NAVI_ADMIN_TOKEN) throw new Error("NAVI_ADMIN_TOKEN is required");
   if (!env.NAVI_CREDENTIAL_KEY) throw new Error("NAVI_CREDENTIAL_KEY is required");
   if (!env.DB) throw new Error("DB binding is required");
@@ -22,12 +30,14 @@ async function buildRuntime(env: Env): Promise<Runtime> {
   const authenticator = new LinkedInAuthenticator(transport, baseUrl);
   const sessions = new SqlSessionStore(env.DB);
   const accounts = new SqlAccountStore(env.DB);
+  const openSocket = options.openSocket ?? env.openSocket;
   const app = createApp({
     accounts,
     sessions,
     authenticator,
     key,
     adminToken: env.NAVI_ADMIN_TOKEN,
+    ...(openSocket ? { openSocket } : {}),
   });
   return { app };
 }

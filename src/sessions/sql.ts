@@ -138,6 +138,33 @@ export class SqlSessionStore {
     return normalizeStoredSession(latest.payload, sessionId.trim());
   }
 
+  /** Returns metadata for the latest version of a session (never includes payload). */
+  async getLatestMeta(sessionId: string): Promise<SessionVersion | null> {
+    try {
+      const row = await this.db
+        .prepare(
+          `SELECT version_id, session_id, valid, imported_at, last_seen_at, invalidated_at
+             FROM session_versions
+            WHERE session_id = ?
+            ORDER BY version_id DESC
+            LIMIT 1`,
+        )
+        .bind(sessionId.trim())
+        .first<VersionRow>();
+      if (!row) return null;
+      return {
+        version_id: Number(row.version_id),
+        session_id: row.session_id,
+        valid: row.valid === 1,
+        imported_at: row.imported_at,
+        last_seen_at: row.last_seen_at,
+        invalidated_at: row.invalidated_at,
+      };
+    } catch {
+      throw new NaviError("session_store_error", "could not read the session store", 500);
+    }
+  }
+
   async setValid(sessionId: string, valid: boolean): Promise<void> {
     const id = sessionId.trim();
     const latest = await this.latest(id, "version_id, payload");

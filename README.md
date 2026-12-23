@@ -174,23 +174,32 @@ Publish rules:
 
 All routes except `GET /healthz` require `Authorization: Bearer <NAVI_ADMIN_TOKEN>`.
 
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `GET` | `/healthz` | Liveness check |
-| `GET` | `/status` | Account (`total`, `enabled`, `with_totp`, `with_mail`, `pending_challenges`, `in_cooldown`) and valid-session counts |
-| `GET` | `/accounts` | List accounts (metadata only) |
-| `POST` | `/accounts` | Store an account and encrypt password, optional `totp_secret`, and optional `mail` (`201`) |
-| `GET` | `/accounts/{id}` | Account metadata |
-| `PATCH` | `/accounts/{id}` | Change username, password, `totp_secret`, `mail` (`null` clears), proxy, user agent, or enabled |
-| `DELETE` | `/accounts/{id}` | Remove an account from the catalog (published session remains) |
-| `PUT` | `/accounts/{id}/mail` | Set or update encrypted mail credentials for automatic email PIN resolution |
-| `DELETE` | `/accounts/{id}/mail` | Remove mail credentials for an account |
-| `POST` | `/accounts/{id}/challenge` | Submit or poll a pending sign-in challenge (`{ code?, poll? }`) |
-| `DELETE` | `/accounts/{id}/challenge` | Clear a pending challenge and cooldown |
-| `POST` | `/admin/refresh/{id}` | Validate and refresh one account (`{ force? }`; `202` on challenge). Alias: `POST /accounts/{id}/refresh` |
-| `POST` | `/admin/refresh/all` | Sweep every enabled account (`{ force? }`). Alias: `POST /admin/refresh-all` |
-| `GET` | `/sessions?valid=true` | Session version metadata (no payloads) |
-| `POST` | `/sessions/{id}/valid` | Enable/disable the latest version of a session |
+- Error responses follow **RFC 9457 Problem Details** (`application/problem+json; charset=utf-8`) with `type`, `title`, `status`, `code`, `detail`, `instance`, and optional `retry_after`.
+- `401 Unauthorized` includes `WWW-Authenticate: Bearer realm="navi"`.
+- Unsupported HTTP methods on matched paths return `405 Method Not Allowed` with an `Allow` header; `HEAD` and `OPTIONS` are supported on all matched resources.
+- `429 Too Many Requests` (cooldown or upstream rate limit) includes a `Retry-After` header.
+- JSON write requests validate `Content-Type: application/json` (`415 Unsupported Media Type` otherwise).
+
+| Method | Path | Status | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/healthz` | `200` | Liveness check |
+| `GET` | `/status` | `200` | Account (`total`, `enabled`, `with_totp`, `with_mail`, `pending_challenges`, `in_cooldown`) and valid-session counts |
+| `GET` | `/accounts` | `200` | List accounts (metadata only) |
+| `POST` | `/accounts` | `201` | Create an account and encrypt password, optional `totp_secret`, and optional `mail` (`Location: /accounts/{id}`) |
+| `GET` | `/accounts/{id}` | `200` | Account metadata |
+| `PATCH` | `/accounts/{id}` | `200` | Partially update username, password, `totp_secret`, `mail` (`null` clears), proxy, user agent, or `enabled` |
+| `DELETE` | `/accounts/{id}` | `204` | Remove an account from the catalog (published session remains) |
+| `GET` | `/accounts/{id}/mail` | `200` | Read mail provider metadata; pass `?verify=true&since_days=1` to test connectivity and check for a recent verification code |
+| `PUT` | `/accounts/{id}/mail` | `200` | Set or replace encrypted mail credentials for automatic email PIN resolution |
+| `DELETE` | `/accounts/{id}/mail` | `204` | Remove mail credentials for an account |
+| `GET` | `/accounts/{id}/challenge` | `200` | Inspect an active pending sign-in challenge (`404` if none or expired) |
+| `POST` | `/accounts/{id}/challenge` | `200` / `202` | Submit or poll a pending sign-in challenge (`{ code?, poll? }`) |
+| `DELETE` | `/accounts/{id}/challenge` | `204` | Clear a pending challenge and cooldown |
+| `GET` | `/sessions?valid=true` | `200` | List session version metadata (no payloads) |
+| `GET` | `/sessions/{id}` | `200` | Latest session version metadata for `{id}` (no payload) |
+| `PATCH` | `/sessions/{id}` | `200` | Enable or disable the latest version of a session (`{ "valid": boolean }`) |
+| `POST` | `/admin/refresh/{id}` | `200` / `202` | Validate and refresh one account (`{ force? }`; `202` on pending challenge) |
+| `POST` | `/admin/refresh/all` | `200` | Sweep every enabled account (`{ force? }`) |
 
 ### Add an account
 
@@ -207,6 +216,13 @@ curl -X POST "$NAVI_BASE_URL/accounts" \
   }'
 ```
 
+### Verify mail credentials
+
+```sh
+curl "$NAVI_BASE_URL/accounts/acct-01/mail?verify=true&since_days=1" \
+  -H "Authorization: Bearer $NAVI_ADMIN_TOKEN"
+```
+
 ### Provision now
 
 ```sh
@@ -219,6 +235,7 @@ Successful refresh returns only metadata:
 ```json
 {
   "result": {
+    "status": "refreshed",
     "account_id": "acct-01",
     "session_id": "acct-01",
     "validation": {
@@ -236,7 +253,7 @@ Successful refresh returns only metadata:
 ### Disable a session without deleting it
 
 ```sh
-curl -X POST "$NAVI_BASE_URL/sessions/acct-01/valid" \
+curl -X PATCH "$NAVI_BASE_URL/sessions/acct-01" \
   -H "Authorization: Bearer $NAVI_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"valid": false}'

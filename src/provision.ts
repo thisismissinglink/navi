@@ -209,10 +209,15 @@ export async function refreshAccount(
   const nowIso = now.toISOString();
 
   if (!options.force && isInCooldown(account, nowIso)) {
+    const untilMs = account.cooldownUntil ? Date.parse(account.cooldownUntil) : Number.NaN;
+    const retryAfter = Number.isFinite(untilMs)
+      ? Math.max(1, Math.ceil((untilMs - now.getTime()) / 1000))
+      : undefined;
     throw new NaviError(
       "account_cooldown",
       `account is in cooldown until ${account.cooldownUntil}`,
       429,
+      retryAfter,
     );
   }
 

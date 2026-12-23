@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **RFC-compliant RESTful HTTP API** (`src/app.ts`, `src/navi-error.ts`, `src/sessions/sql.ts`):
+  - All error responses now return **RFC 9457 Problem Details** (`application/problem+json; charset=utf-8`).
+  - Added `405 Method Not Allowed` with `Allow` header, `HEAD` and `OPTIONS` support, `WWW-Authenticate: Bearer realm="navi"` on `401`, `Retry-After` on `429`, `415 Unsupported Media Type` on non-JSON write bodies, and `Location` header on `201 Created` (`POST /accounts`).
+  - Standardized all `DELETE` endpoints (`/accounts/{id}`, `/accounts/{id}/mail`, `/accounts/{id}/challenge`) to return `204 No Content`.
+  - Replaced `POST /sessions/{id}/valid` with `GET /sessions/{id}` and `PATCH /sessions/{id}` (`{ "valid": boolean }`).
+  - Added `GET /accounts/{id}/challenge` to inspect active pending sign-in challenges.
+  - Replaced `POST /accounts/{id}/mail/test` with `GET /accounts/{id}/mail?verify=true&since_days=1`, and made `PUT /accounts/{id}/mail` return the symmetric `{ mail }` representation.
+  - Removed backward-compatible refresh aliases (`POST /admin/refresh-all`, `POST /accounts/{id}/refresh`), keeping `POST /admin/refresh/all` and `POST /admin/refresh/{id}` canonical.
+
 ## [1.2.0] - 2026-12-22
 
 ### Added

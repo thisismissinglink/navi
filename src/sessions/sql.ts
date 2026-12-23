@@ -131,6 +131,13 @@ export class SqlSessionStore {
     }
   }
 
+  /** Returns the latest stored session only when it is currently valid. */
+  async getLatest(sessionId: string): Promise<Session | null> {
+    const latest = await this.latest(sessionId.trim(), "version_id, payload, valid");
+    if (!latest || latest.valid !== 1 || latest.payload === null) return null;
+    return normalizeStoredSession(latest.payload, sessionId.trim());
+  }
+
   async setValid(sessionId: string, valid: boolean): Promise<void> {
     const id = sessionId.trim();
     const latest = await this.latest(id, "version_id, payload");

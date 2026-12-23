@@ -5,6 +5,7 @@ import type { AccountStore } from "./store.js";
 import type {
   AccountRecord,
   CreateAccountInput,
+  PendingChallengeRecord,
   RefreshMark,
   UpdateAccountPatch,
 } from "./types.js";
@@ -20,6 +21,11 @@ interface AccountRow {
   updated_at: string;
   last_refresh_at: string | null;
   last_error: string | null;
+  totp_secret_enc: string | null;
+  pending_challenge_enc: string | null;
+  pending_challenge_type: string | null;
+  pending_challenge_expires_at: string | null;
+  cooldown_until: string | null;
 }
 
 function fromRow(row: AccountRow): AccountRecord {
@@ -34,6 +40,17 @@ function fromRow(row: AccountRow): AccountRecord {
     updatedAt: row.updated_at,
     ...(row.last_refresh_at !== null ? { lastRefreshAt: row.last_refresh_at } : {}),
     ...(row.last_error !== null ? { lastError: row.last_error } : {}),
+    ...(row.totp_secret_enc !== null ? { totpSecretEnc: row.totp_secret_enc } : {}),
+    ...(row.pending_challenge_enc !== null
+      ? { pendingChallengeEnc: row.pending_challenge_enc }
+      : {}),
+    ...(row.pending_challenge_type !== null
+      ? { pendingChallengeType: row.pending_challenge_type }
+      : {}),
+    ...(row.pending_challenge_expires_at !== null
+      ? { pendingChallengeExpiresAt: row.pending_challenge_expires_at }
+      : {}),
+    ...(row.cooldown_until !== null ? { cooldownUntil: row.cooldown_until } : {}),
   };
 }
 
@@ -73,13 +90,14 @@ export class SqlAccountStore implements AccountStore {
       enabled: input.enabled ?? true,
       createdAt: now,
       updatedAt: now,
+      ...(input.totpSecretEnc ? { totpSecretEnc: input.totpSecretEnc } : {}),
     };
     try {
       await this.db
         .prepare(
           `INSERT INTO accounts
-             (id,username,password_enc,proxy,user_agent,enabled,created_at,updated_at)
-           VALUES (?,?,?,?,?,?,?,?)`,
+             (id,username,password_enc,proxy,user_agent,enabled,totp_secret_enc,created_at,updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?)`,
         )
         .bind(
           record.id,
@@ -88,6 +106,7 @@ export class SqlAccountStore implements AccountStore {
           record.proxy ?? null,
           record.userAgent ?? null,
           record.enabled ? 1 : 0,
+          record.totpSecretEnc ?? null,
           record.createdAt,
           record.updatedAt,
         )
@@ -134,6 +153,10 @@ export class SqlAccountStore implements AccountStore {
       sets.push("enabled = ?");
       values.push(patch.enabled ? 1 : 0);
     }
+    if (patch.totpSecretEnc !== undefined) {
+      sets.push("totp_secret_enc = ?");
+      values.push(patch.totpSecretEnc);
+    }
     values.push(id);
     try {
       await this.db
@@ -166,6 +189,53 @@ export class SqlAccountStore implements AccountStore {
         .run();
     } catch {
       // A bookkeeping failure must not hide the provisioning outcome.
+    }
+  }
+
+  async setPendingChallenge(
+    id: string,
+    pending: PendingChallengeRecord | null,
+    now: string,
+  ): Promise<void> {
+    try {
+      if (pending) {
+        await this.db
+          .prepare(
+            `UPDATE accounts
+                SET pending_challenge_enc = ?,
+                    pending_challenge_type = ?,
+                    pending_challenge_expires_at = ?,
+                    updated_at = ?
+              WHERE id = ?`,
+          )
+          .bind(pending.encrypted, pending.type, pending.expiresAt, now, id)
+          .run();
+      } else {
+        await this.db
+          .prepare(
+            `UPDATE accounts
+                SET pending_challenge_enc = NULL,
+                    pending_challenge_type = NULL,
+                    pending_challenge_expires_at = NULL,
+                    updated_at = ?
+              WHERE id = ?`,
+          )
+          .bind(now, id)
+          .run();
+      }
+    } catch {
+      throw new NaviError("account_store_error", "could not store the pending challenge", 500);
+    }
+  }
+
+  async setCooldown(id: string, until: string | null, now: string): Promise<void> {
+    try {
+      await this.db
+        .prepare("UPDATE accounts SET cooldown_until = ?, updated_at = ? WHERE id = ?")
+        .bind(until, now, id)
+        .run();
+    } catch {
+      throw new NaviError("account_store_error", "could not store the account cooldown", 500);
     }
   }
 }

@@ -1,11 +1,17 @@
 import type { AccountStore } from "./accounts/store.js";
 import { newAccountId } from "./accounts/id.js";
 import { type AccountRecord, toPublicAccount, type UpdateAccountPatch } from "./accounts/types.js";
-import { accountAad, encryptSecret } from "./crypto.js";
+import { accountAad, encryptSecret, totpAad } from "./crypto.js";
 import { NaviError, toPublicError } from "./navi-error.js";
 import type { ProvisionDeps } from "./provision.js";
-import { refreshAccountById, refreshAllAccounts } from "./provision.js";
+import {
+  clearAccountChallenge,
+  refreshAccountById,
+  refreshAllAccounts,
+  resolveAccountChallenge,
+} from "./provision.js";
 import type { SqlSessionStore } from "./sessions/sql.js";
+import { normalizeTotpSecret } from "./totp.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
 const ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -105,6 +111,15 @@ function optionalString(
   return value;
 }
 
+function optionalBoolean(body: Record<string, unknown>, key: string): boolean | undefined {
+  const value = body[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") {
+    throw new NaviError("invalid_request", `${key} must be a boolean`, 400);
+  }
+  return value;
+}
+
 function validProxy(value: string): boolean {
   try {
     const url = new URL(value);
@@ -119,14 +134,6 @@ function parseProxy(body: Record<string, unknown>): string | null | undefined {
   if (value === undefined || value === null) return value;
   if (!validProxy(value)) throw new NaviError("invalid_request", "proxy url is invalid", 400);
   return value;
-}
-
-function parseEnabled(body: Record<string, unknown>): boolean | undefined {
-  if (body.enabled === undefined) return undefined;
-  if (typeof body.enabled !== "boolean") {
-    throw new NaviError("invalid_request", "enabled must be a boolean", 400);
-  }
-  return body.enabled;
 }
 
 function parseValidQuery(url: URL): boolean {
@@ -164,6 +171,7 @@ export function createApp(deps: AppDeps): NaviApp {
       }
 
       if (method === "GET" && path === "/status") {
+        const nowIso = (deps.now?.() ?? new Date()).toISOString();
         const [accounts, sessions] = await Promise.all([
           deps.accounts.list(),
           deps.sessions.list(true),
@@ -172,6 +180,15 @@ export function createApp(deps: AppDeps): NaviApp {
           accounts: {
             total: accounts.length,
             enabled: accounts.filter((account) => account.enabled).length,
+            with_totp: accounts.filter((account) => Boolean(account.totpSecretEnc)).length,
+            pending_challenges: accounts.filter(
+              (account) =>
+                Boolean(account.pendingChallengeEnc) &&
+                (!account.pendingChallengeExpiresAt || account.pendingChallengeExpiresAt > nowIso),
+            ).length,
+            in_cooldown: accounts.filter(
+              (account) => Boolean(account.cooldownUntil && account.cooldownUntil > nowIso),
+            ).length,
           },
           sessions: { valid: sessions.length },
         });
@@ -195,9 +212,18 @@ export function createApp(deps: AppDeps): NaviApp {
           }
           const proxy = parseProxy(body);
           const userAgent = optionalString(body, "user_agent", 1024);
-          const enabled = parseEnabled(body) ?? true;
+          const enabled = optionalBoolean(body, "enabled") ?? true;
+          const rawTotp = optionalString(body, "totp_secret", 512);
           const accountId = id ?? newAccountId();
           const passwordEnc = await encryptSecret(deps.key, password, accountAad(accountId));
+          let totpSecretEnc: string | undefined;
+          if (rawTotp) {
+            totpSecretEnc = await encryptSecret(
+              deps.key,
+              normalizeTotpSecret(rawTotp),
+              totpAad(accountId),
+            );
+          }
           const account = await deps.accounts.create(
             {
               id: accountId,
@@ -205,6 +231,7 @@ export function createApp(deps: AppDeps): NaviApp {
               passwordEnc,
               ...(proxy ? { proxy } : {}),
               ...(userAgent ? { userAgent } : {}),
+              ...(totpSecretEnc ? { totpSecretEnc } : {}),
               enabled,
             },
             new Date().toISOString(),
@@ -213,13 +240,34 @@ export function createApp(deps: AppDeps): NaviApp {
         }
       }
 
+      const challengePath = idFromPath(path, /^\/accounts\/([^/]+)\/challenge$/);
+      if (challengePath) {
+        if (method === "POST") {
+          const body = await readJson(request);
+          const code = optionalString(body, "code", 64);
+          const poll = optionalBoolean(body, "poll");
+          const result = await resolveAccountChallenge(deps, challengePath, {
+            ...(code ? { code } : {}),
+            ...(poll !== undefined ? { poll } : {}),
+          });
+          return json(result.status === "challenge" ? 202 : 200, { result });
+        }
+        if (method === "DELETE") {
+          await clearAccountChallenge(deps, challengePath);
+          return json(200, { cleared: true, id: challengePath });
+        }
+        throw new NaviError("not_found", "route not found", 404);
+      }
+
       const refreshPath = idFromPath(path, /^\/accounts\/([^/]+)\/refresh$/);
       if (refreshPath) {
         if (method !== "POST") {
           throw new NaviError("not_found", "route not found", 404);
         }
-        const result = await refreshAccountById(deps, refreshPath);
-        return json(200, { result });
+        const body = await readJson(request);
+        const force = optionalBoolean(body, "force") ?? false;
+        const result = await refreshAccountById(deps, refreshPath, { force });
+        return json(result.status === "challenge" ? 202 : 200, { result });
       }
 
       const accountPath = idFromPath(path, /^\/accounts\/([^/]+)$/);
@@ -243,11 +291,21 @@ export function createApp(deps: AppDeps): NaviApp {
               accountAad(accountPath),
             );
           }
+          const rawTotp = optionalString(body, "totp_secret", 512);
+          if (rawTotp === null) {
+            patch.totpSecretEnc = null;
+          } else if (rawTotp !== undefined) {
+            patch.totpSecretEnc = await encryptSecret(
+              deps.key,
+              normalizeTotpSecret(rawTotp),
+              totpAad(accountPath),
+            );
+          }
           const proxy = parseProxy(body);
           if (proxy !== undefined) patch.proxy = proxy;
           const userAgent = optionalString(body, "user_agent", 1024);
           if (userAgent !== undefined) patch.userAgent = userAgent;
-          const enabled = parseEnabled(body);
+          const enabled = optionalBoolean(body, "enabled");
           if (enabled !== undefined) patch.enabled = enabled;
           const updated = await deps.accounts.update(
             accountPath,
@@ -265,7 +323,9 @@ export function createApp(deps: AppDeps): NaviApp {
       }
 
       if (method === "POST" && path === "/admin/refresh-all") {
-        const summary = await refreshAllAccounts(deps);
+        const body = await readJson(request);
+        const force = optionalBoolean(body, "force") ?? false;
+        const summary = await refreshAllAccounts(deps, { force });
         return json(200, { summary });
       }
 

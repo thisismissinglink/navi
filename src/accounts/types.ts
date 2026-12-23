@@ -9,9 +9,20 @@ export interface AccountRecord {
   updatedAt: string;
   lastRefreshAt?: string;
   lastError?: string;
+  totpSecretEnc?: string;
+  pendingChallengeEnc?: string;
+  pendingChallengeType?: string;
+  pendingChallengeExpiresAt?: string;
+  cooldownUntil?: string;
 }
 
-/** Account shape returned by the API. Never contains password material. */
+export interface PendingChallengeRecord {
+  encrypted: string;
+  type: string;
+  expiresAt: string;
+}
+
+/** Account shape returned by the API. Never contains password/TOTP material. */
 export interface PublicAccount {
   id: string;
   username: string;
@@ -22,6 +33,12 @@ export interface PublicAccount {
   updated_at: string;
   last_refresh_at?: string;
   last_error?: string;
+  has_totp: boolean;
+  pending_challenge?: {
+    type: string;
+    expires_at: string;
+  };
+  cooldown_until?: string;
 }
 
 export interface CreateAccountInput {
@@ -31,6 +48,7 @@ export interface CreateAccountInput {
   proxy?: string;
   userAgent?: string;
   enabled?: boolean;
+  totpSecretEnc?: string;
 }
 
 export interface UpdateAccountPatch {
@@ -39,6 +57,7 @@ export interface UpdateAccountPatch {
   proxy?: string | null;
   userAgent?: string | null;
   enabled?: boolean;
+  totpSecretEnc?: string | null;
 }
 
 export interface RefreshMark {
@@ -57,5 +76,15 @@ export function toPublicAccount(account: AccountRecord): PublicAccount {
     updated_at: account.updatedAt,
     ...(account.lastRefreshAt ? { last_refresh_at: account.lastRefreshAt } : {}),
     ...(account.lastError ? { last_error: account.lastError } : {}),
+    has_totp: Boolean(account.totpSecretEnc),
+    ...(account.pendingChallengeType && account.pendingChallengeExpiresAt
+      ? {
+          pending_challenge: {
+            type: account.pendingChallengeType,
+            expires_at: account.pendingChallengeExpiresAt,
+          },
+        }
+      : {}),
+    ...(account.cooldownUntil ? { cooldown_until: account.cooldownUntil } : {}),
   };
 }

@@ -18,9 +18,15 @@ function fromLinkError(error: LinkError): NaviError {
     case "login_challenge":
       return new NaviError(
         "login_challenge",
-        "LinkedIn requires a manual challenge (checkpoint, CAPTCHA, or MFA)",
+        "LinkedIn requires a verification challenge (checkpoint, CAPTCHA, or MFA)",
         422,
       );
+    case "account_restricted":
+      return new NaviError("account_restricted", error.message, 403);
+    case "challenge_expired":
+      return new NaviError("challenge_expired", error.message, 422);
+    case "challenge_rejected":
+      return new NaviError("challenge_rejected", error.message, 422);
     case "rate_limited":
       return new NaviError("rate_limited", "LinkedIn rate limited the request", 429);
     case "upstream_timeout":

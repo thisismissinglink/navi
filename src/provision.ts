@@ -1,19 +1,25 @@
-import { accountAad, decryptSecret } from "./crypto.js";
+import { accountAad, challengeAad, decryptSecret, encryptSecret, totpAad } from "./crypto.js";
 import type { AccountRecord } from "./accounts/types.js";
 import type { AccountStore } from "./accounts/store.js";
 import { NaviError, toNaviError, toStoredError } from "./navi-error.js";
 import type { PublishResult, Session } from "./sessions/types.js";
 import type { SqlSessionStore } from "./sessions/sql.js";
-import type {
-  LoginResult,
-  SiteAuthenticator,
-  SiteCredentials,
-} from "./site/contracts.js";
+import type { SiteCredentials } from "./site/contracts.js";
+import {
+  AccountRestrictedError,
+  type AuthFlowResult,
+  type AuthOptions,
+  type ChallengeKind,
+  type ChallengeState,
+  type LinkedInAuthenticator,
+} from "./site/linkedin/authenticator.js";
+
+const DEFAULT_RESTRICTION_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 
 export interface ProvisionDeps {
   accounts: AccountStore;
   sessions: SqlSessionStore;
-  authenticator: SiteAuthenticator;
+  authenticator: LinkedInAuthenticator;
   key: CryptoKey;
   now?: () => Date;
 }
@@ -26,27 +32,55 @@ export interface ValidationSummary {
   full_name?: string;
 }
 
-export interface RefreshOutcome {
-  account_id: string;
-  session_id: string;
-  validation: ValidationSummary;
-  published: PublishResult;
+export interface PendingChallengeSummary {
+  type: ChallengeKind;
+  expires_at: string;
+  message: string;
 }
+
+export type RefreshOutcome =
+  | {
+      status: "refreshed" | "kept";
+      account_id: string;
+      session_id: string;
+      validation: ValidationSummary;
+      published: PublishResult;
+    }
+  | {
+      status: "challenge";
+      account_id: string;
+      session_id: string;
+      challenge: PendingChallengeSummary;
+    };
 
 export interface RefreshSummary {
   attempted: number;
   succeeded: number;
+  kept: number;
+  challenged: number;
+  skipped: number;
   failed: number;
   results: Array<{
     account_id: string;
     ok: boolean;
+    status: "refreshed" | "kept" | "challenge" | "skipped" | "failed";
     error?: string;
+    challenge?: PendingChallengeSummary;
     published?: PublishResult;
   }>;
 }
 
-function timestamp(deps: ProvisionDeps): string {
-  return (deps.now?.() ?? new Date()).toISOString();
+export interface RefreshOptions {
+  force?: boolean;
+}
+
+export interface ResolveChallengeInput {
+  code?: string;
+  poll?: boolean;
+}
+
+function nowDate(deps: ProvisionDeps): Date {
+  return deps.now?.() ?? new Date();
 }
 
 function validationSummary(account: Record<string, unknown>): ValidationSummary {
@@ -72,78 +106,325 @@ function buildSession(account: AccountRecord, credentials: SiteCredentials): Ses
   return session;
 }
 
-/**
- * Obtains a fresh cookie session for one account with the browserless flow,
- * validates it, and only then publishes it. A failed attempt never replaces
- * the previous stored session.
- */
-export async function refreshAccount(
+function sessionToCredentials(session: Session): SiteCredentials {
+  const creds: SiteCredentials = {
+    liAt: session.li_at,
+    jsessionid: session.jsessionid,
+  };
+  if (session.bcookie) creds.bcookie = session.bcookie;
+  if (session.bscookie) creds.bscookie = session.bscookie;
+  if (session.user_agent) creds.userAgent = session.user_agent;
+  return creds;
+}
+
+function isInCooldown(account: AccountRecord, nowIso: string): boolean {
+  return Boolean(account.cooldownUntil && account.cooldownUntil > nowIso);
+}
+
+async function handleFlowOutcome(
   deps: ProvisionDeps,
   account: AccountRecord,
+  flow: AuthFlowResult,
+  nowIso: string,
 ): Promise<RefreshOutcome> {
-  const now = timestamp(deps);
-  let login: LoginResult;
-  try {
-    const password = await decryptSecret(deps.key, account.passwordEnc, accountAad(account.id));
-    login = await deps.authenticator.login({
-      username: account.username,
-      password,
-      ...(account.proxy ? { proxy: account.proxy } : {}),
-      ...(account.userAgent ? { userAgent: account.userAgent } : {}),
-    });
-  } catch (error) {
-    const navi = toNaviError(error);
-    await deps.accounts.markRefresh(account.id, { ok: false, error: toStoredError(navi) }, now);
-    throw navi;
+  if (flow.status === "challenge") {
+    const encrypted = await encryptSecret(
+      deps.key,
+      JSON.stringify(flow.challenge),
+      challengeAad(account.id),
+    );
+    await deps.accounts.setPendingChallenge(
+      account.id,
+      {
+        encrypted,
+        type: flow.challenge.kind,
+        expiresAt: flow.challenge.expiresAt,
+      },
+      nowIso,
+    );
+    await deps.accounts.markRefresh(
+      account.id,
+      { ok: false, error: `login_challenge (${flow.challenge.kind}): ${flow.message}`.slice(0, 300) },
+      nowIso,
+    );
+    return {
+      status: "challenge",
+      account_id: account.id,
+      session_id: account.id,
+      challenge: {
+        type: flow.challenge.kind,
+        expires_at: flow.challenge.expiresAt,
+        message: flow.message,
+      },
+    };
   }
 
   let published: PublishResult;
   try {
-    published = await deps.sessions.publish([buildSession(account, login.credentials)]);
+    published = await deps.sessions.publish([buildSession(account, flow.credentials)]);
   } catch (error) {
     const navi = toNaviError(error);
-    await deps.accounts.markRefresh(account.id, { ok: false, error: toStoredError(navi) }, now);
+    await deps.accounts.markRefresh(account.id, { ok: false, error: toStoredError(navi) }, nowIso);
     throw navi;
   }
 
-  await deps.accounts.markRefresh(account.id, { ok: true }, now);
+  await deps.accounts.setPendingChallenge(account.id, null, nowIso);
+  await deps.accounts.setCooldown(account.id, null, nowIso);
+  await deps.accounts.markRefresh(account.id, { ok: true }, nowIso);
   return {
+    status: "refreshed",
     account_id: account.id,
     session_id: account.id,
-    validation: validationSummary(login.account),
+    validation: validationSummary(flow.account),
     published,
   };
+}
+
+/**
+ * Validates the currently stored session first (unless force=true) to avoid
+ * unnecessary logins. Only runs the browserless login flow when the stored
+ * session is missing, invalid, or force=true. A failed or challenged attempt
+ * never replaces the previous valid session.
+ */
+export async function refreshAccount(
+  deps: ProvisionDeps,
+  account: AccountRecord,
+  options: RefreshOptions = {},
+): Promise<RefreshOutcome> {
+  const now = nowDate(deps);
+  const nowIso = now.toISOString();
+
+  if (!options.force && isInCooldown(account, nowIso)) {
+    throw new NaviError(
+      "account_cooldown",
+      `account is in cooldown until ${account.cooldownUntil}`,
+      429,
+    );
+  }
+
+  const existing = await deps.sessions.getLatest(account.id);
+
+  if (!options.force && existing) {
+    try {
+      const validated = await deps.authenticator.validate(
+        sessionToCredentials(existing),
+        account.proxy ?? existing.proxy,
+      );
+      const published = await deps.sessions.publish([existing]);
+      await deps.accounts.setPendingChallenge(account.id, null, nowIso);
+      await deps.accounts.setCooldown(account.id, null, nowIso);
+      await deps.accounts.markRefresh(account.id, { ok: true }, nowIso);
+      return {
+        status: "kept",
+        account_id: account.id,
+        session_id: account.id,
+        validation: validationSummary(validated),
+        published,
+      };
+    } catch {
+      // Existing session is no longer accepted by LinkedIn; fall through to login.
+    }
+  }
+
+  let flow: AuthFlowResult;
+  try {
+    const password = await decryptSecret(deps.key, account.passwordEnc, accountAad(account.id));
+    const authOpts: AuthOptions = { now: () => now };
+    if (account.totpSecretEnc) {
+      authOpts.totpSecret = await decryptSecret(
+        deps.key,
+        account.totpSecretEnc,
+        totpAad(account.id),
+      );
+    }
+    if (existing && (existing.bcookie || existing.bscookie)) {
+      authOpts.device = {
+        ...(existing.bcookie ? { bcookie: existing.bcookie } : {}),
+        ...(existing.bscookie ? { bscookie: existing.bscookie } : {}),
+      };
+    }
+    flow = await deps.authenticator.authenticate(
+      {
+        username: account.username,
+        password,
+        ...(account.proxy ? { proxy: account.proxy } : {}),
+        ...(account.userAgent ? { userAgent: account.userAgent } : {}),
+      },
+      authOpts,
+    );
+  } catch (error) {
+    if (error instanceof AccountRestrictedError) {
+      const until =
+        error.liftAt ?? new Date(now.getTime() + DEFAULT_RESTRICTION_COOLDOWN_MS).toISOString();
+      await deps.accounts.setCooldown(account.id, until, nowIso);
+      await deps.accounts.setPendingChallenge(account.id, null, nowIso);
+    }
+    const navi = toNaviError(error);
+    await deps.accounts.markRefresh(account.id, { ok: false, error: toStoredError(navi) }, nowIso);
+    throw navi;
+  }
+
+  return handleFlowOutcome(deps, account, flow, nowIso);
 }
 
 export async function refreshAccountById(
   deps: ProvisionDeps,
   accountId: string,
+  options: RefreshOptions = {},
 ): Promise<RefreshOutcome> {
   const account = await deps.accounts.get(accountId);
   if (!account) throw new NaviError("account_not_found", "account not found", 404);
   if (!account.enabled) throw new NaviError("account_disabled", "account is disabled", 409);
-  return refreshAccount(deps, account);
+  return refreshAccount(deps, account, options);
 }
 
-/** Cron/administrative sweep. One failure does not stop the others. */
-export async function refreshAllAccounts(deps: ProvisionDeps): Promise<RefreshSummary> {
+export async function resolveAccountChallenge(
+  deps: ProvisionDeps,
+  accountId: string,
+  input: ResolveChallengeInput,
+): Promise<RefreshOutcome> {
+  const account = await deps.accounts.get(accountId);
+  if (!account) throw new NaviError("account_not_found", "account not found", 404);
+  if (!account.enabled) throw new NaviError("account_disabled", "account is disabled", 409);
+  if (!account.pendingChallengeEnc) {
+    throw new NaviError("no_pending_challenge", "account has no pending sign-in challenge", 409);
+  }
+
+  const now = nowDate(deps);
+  const nowIso = now.toISOString();
+
+  if (account.pendingChallengeExpiresAt && account.pendingChallengeExpiresAt <= nowIso) {
+    await deps.accounts.setPendingChallenge(account.id, null, nowIso);
+    throw new NaviError("challenge_expired", "the pending sign-in challenge has expired", 422);
+  }
+
+  let pending: ChallengeState;
+  try {
+    const raw = await decryptSecret(deps.key, account.pendingChallengeEnc, challengeAad(account.id));
+    pending = JSON.parse(raw) as ChallengeState;
+  } catch {
+    await deps.accounts.setPendingChallenge(account.id, null, nowIso);
+    throw new NaviError("challenge_expired", "stored challenge state could not be loaded", 422);
+  }
+
+  let flow: AuthFlowResult;
+  try {
+    const password = await decryptSecret(deps.key, account.passwordEnc, accountAad(account.id));
+    const authOpts: AuthOptions = {
+      pending,
+      now: () => now,
+      ...(input.code !== undefined ? { code: input.code } : {}),
+      ...(input.poll !== undefined ? { poll: input.poll } : {}),
+    };
+    if (account.totpSecretEnc && !input.code && !input.poll) {
+      authOpts.totpSecret = await decryptSecret(
+        deps.key,
+        account.totpSecretEnc,
+        totpAad(account.id),
+      );
+    }
+    flow = await deps.authenticator.authenticate(
+      {
+        username: account.username,
+        password,
+        ...(account.proxy ? { proxy: account.proxy } : {}),
+        ...(account.userAgent ? { userAgent: account.userAgent } : {}),
+      },
+      authOpts,
+    );
+  } catch (error) {
+    if (error instanceof AccountRestrictedError) {
+      const until =
+        error.liftAt ?? new Date(now.getTime() + DEFAULT_RESTRICTION_COOLDOWN_MS).toISOString();
+      await deps.accounts.setCooldown(account.id, until, nowIso);
+      await deps.accounts.setPendingChallenge(account.id, null, nowIso);
+    }
+    const navi = toNaviError(error);
+    if (navi.code === "challenge_expired") {
+      await deps.accounts.setPendingChallenge(account.id, null, nowIso);
+    }
+    await deps.accounts.markRefresh(account.id, { ok: false, error: toStoredError(navi) }, nowIso);
+    throw navi;
+  }
+
+  return handleFlowOutcome(deps, account, flow, nowIso);
+}
+
+export async function clearAccountChallenge(
+  deps: ProvisionDeps,
+  accountId: string,
+): Promise<void> {
+  const account = await deps.accounts.get(accountId);
+  if (!account) throw new NaviError("account_not_found", "account not found", 404);
+  const nowIso = nowDate(deps).toISOString();
+  await deps.accounts.setPendingChallenge(account.id, null, nowIso);
+  await deps.accounts.setCooldown(account.id, null, nowIso);
+}
+
+/** Cron/administrative sweep. One failure or challenge does not stop the others. */
+export async function refreshAllAccounts(
+  deps: ProvisionDeps,
+  options: RefreshOptions = {},
+): Promise<RefreshSummary> {
+  const nowIso = nowDate(deps).toISOString();
   const accounts = (await deps.accounts.list()).filter((account) => account.enabled);
-  const summary: RefreshSummary = { attempted: 0, succeeded: 0, failed: 0, results: [] };
+  const summary: RefreshSummary = {
+    attempted: 0,
+    succeeded: 0,
+    kept: 0,
+    challenged: 0,
+    skipped: 0,
+    failed: 0,
+    results: [],
+  };
+
   for (const account of accounts) {
-    summary.attempted++;
-    try {
-      const outcome = await refreshAccount(deps, account);
-      summary.succeeded++;
+    if (!options.force && isInCooldown(account, nowIso)) {
+      summary.skipped++;
       summary.results.push({
         account_id: account.id,
-        ok: true,
-        published: outcome.published,
+        ok: false,
+        status: "skipped",
+        error: `account_cooldown: until ${account.cooldownUntil}`,
       });
+      continue;
+    }
+
+    summary.attempted++;
+    try {
+      const outcome = await refreshAccount(deps, account, options);
+      if (outcome.status === "challenge") {
+        summary.challenged++;
+        summary.results.push({
+          account_id: account.id,
+          ok: false,
+          status: "challenge",
+          challenge: outcome.challenge,
+        });
+      } else if (outcome.status === "kept") {
+        summary.succeeded++;
+        summary.kept++;
+        summary.results.push({
+          account_id: account.id,
+          ok: true,
+          status: "kept",
+          published: outcome.published,
+        });
+      } else {
+        summary.succeeded++;
+        summary.results.push({
+          account_id: account.id,
+          ok: true,
+          status: "refreshed",
+          published: outcome.published,
+        });
+      }
     } catch (error) {
       summary.failed++;
       summary.results.push({
         account_id: account.id,
         ok: false,
+        status: "failed",
         error: toStoredError(error),
       });
     }

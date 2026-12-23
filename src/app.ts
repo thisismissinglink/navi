@@ -8,6 +8,7 @@ import {
   parseMailCredentialsInput,
 } from "./mail/index.js";
 import { NaviError, toProblemDetails } from "./navi-error.js";
+import { buildOpenApiSpec } from "./openapi.js";
 import type { ProvisionDeps } from "./provision.js";
 import {
   clearAccountChallenge,
@@ -250,6 +251,13 @@ export function createApp(deps: AppDeps): NaviApp {
       const allowed = ["GET", "HEAD", "OPTIONS"];
       if (method === "OPTIONS") return optionsResponse(allowed);
       if (method === "GET") return json(200, { ok: true });
+      return methodNotAllowed(allowed, path);
+    }
+
+    if (path === "/openapi.json") {
+      const allowed = ["GET", "HEAD", "OPTIONS"];
+      if (method === "OPTIONS") return optionsResponse(allowed);
+      if (method === "GET") return json(200, buildOpenApiSpec(url.origin));
       return methodNotAllowed(allowed, path);
     }
 

@@ -5,7 +5,7 @@ import type { Env, ExecutionContextLike, ScheduledEventLike } from "./env.js";
 import type { TlsSocketOpener } from "./mail/contracts.js";
 import { refreshAllAccounts } from "./provision.js";
 import { SqlSessionStore } from "./sessions/sql.js";
-import { FetchHttpTransport } from "./site/fetch-transport.js";
+import { FetchHttpTransport, type ProxyFetchFn } from "./site/fetch-transport.js";
 import { LinkedInAuthenticator } from "./site/linkedin/authenticator.js";
 
 interface Runtime {
@@ -14,6 +14,7 @@ interface Runtime {
 
 export interface BuildRuntimeOptions {
   openSocket?: TlsSocketOpener;
+  proxyFetch?: ProxyFetchFn;
 }
 
 export async function buildRuntime(
@@ -25,7 +26,13 @@ export async function buildRuntime(
   if (!env.DB) throw new Error("DB binding is required");
 
   const key = await importCredentialKey(env.NAVI_CREDENTIAL_KEY);
-  const transport = new FetchHttpTransport();
+  const proxyFetch = options.proxyFetch ?? env.proxyFetch;
+  const relayUrl = env.NAVI_PROXY_RELAY_URL?.trim();
+  const relayToken = env.NAVI_PROXY_RELAY_TOKEN?.trim();
+  const transport = new FetchHttpTransport({
+    ...(proxyFetch ? { proxyFetch } : {}),
+    ...(relayUrl ? { proxyRelay: { url: relayUrl, ...(relayToken ? { token: relayToken } : {}) } } : {}),
+  });
   const baseUrl = env.NAVI_LINKEDIN_BASE_URL?.trim() || undefined;
   const authenticator = new LinkedInAuthenticator(transport, baseUrl);
   const sessions = new SqlSessionStore(env.DB);
@@ -43,13 +50,25 @@ export async function buildRuntime(
 }
 
 function configError(message: string): Response {
-  return new Response(JSON.stringify({ error: { code: "configuration_error", message } }), {
-    status: 500,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "cache-control": "no-store",
+  return new Response(
+    JSON.stringify({
+      type: "urn:navi:error:configuration_error",
+      title: "Internal Server Error",
+      status: 500,
+      code: "configuration_error",
+      detail: message,
+    }),
+    {
+      status: 500,
+      headers: {
+        "content-type": "application/problem+json; charset=utf-8",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "referrer-policy": "no-referrer",
+      },
     },
-  });
+  );
 }
 
 export default {

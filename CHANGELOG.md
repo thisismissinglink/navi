@@ -5,18 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.0.0] - 2026-12-22
 
 ### Added
 
+- **OpenAPI 3.1.0 specification** (`GET /openapi.json`, `src/openapi.ts`): exposes the full machine-readable API contract, Bearer security scheme, and RFC 9457 error schema.
+- **Per-account concurrency lock** (`migrations/0006_refresh_lock.sql`, `src/accounts/sql.ts`, `src/provision.ts`): atomic `refresh_lock_until` lease prevents overlapping cron and manual refresh calls for the same account (`409 Conflict` on direct calls; cleanly skipped on sweeps).
+- **Per-account proxy egress relay** (`src/site/fetch-transport.ts`, `src/env.ts`, `src/index.ts`): supports an injected `proxyFetch` hook or HTTPS relay gateway (`NAVI_PROXY_RELAY_URL` + optional `NAVI_PROXY_RELAY_TOKEN`) whenever an account configures `proxy`, falling back to direct `fetch` when unset.
 - **Disabled / restricted account detection & re-evaluation scheduling** (`migrations/0005_account_disabled.sql`, `src/site/linkedin/authenticator.ts`, `src/provision.ts`, `src/accounts/`):
   - Detects disabled, locked, suspended, hibernated, and temporarily restricted accounts across both UAS login responses and web checkpoint pages (English/Spanish copy, URLs, and embedded JSON timestamps).
   - Extracts explicit lift dates and relative retry durations (e.g., `"try again in 24 hours"`), falling back to per-reason intervals (`6h` restricted, `12h` locked, `24h` disabled, `72h` suspended/hibernated).
   - Persists `disabled_reason` and `next_eval_at` on `accounts` (indexed) and skips scheduled sweeps until `next_eval_at` is reached, automatically re-evaluating once due and clearing the state on recovery.
 
-### Changed
+### Changed (Breaking)
 
-- **RFC-compliant RESTful HTTP API** (`src/app.ts`, `src/navi-error.ts`, `src/sessions/sql.ts`):
+- **RFC-compliant RESTful HTTP API** (`src/app.ts`, `src/navi-error.ts`, `src/sessions/sql.ts`, `src/index.ts`):
   - All error responses now return **RFC 9457 Problem Details** (`application/problem+json; charset=utf-8`).
   - Added `405 Method Not Allowed` with `Allow` header, `HEAD` and `OPTIONS` support, `WWW-Authenticate: Bearer realm="navi"` on `401`, `Retry-After` on `429`, `415 Unsupported Media Type` on non-JSON write bodies, and `Location` header on `201 Created` (`POST /accounts`).
   - Standardized all `DELETE` endpoints (`/accounts/{id}`, `/accounts/{id}/mail`, `/accounts/{id}/challenge`) to return `204 No Content`.
@@ -66,6 +69,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Deployment assets**: migration files for session versions and accounts, local deployment configuration, and CI typecheck workflow.
 - **Project documentation and artwork**: README with architecture, API examples, security notes, limitations, and a custom `navi` icon.
 
+[2.0.0]: https://github.com/thisismissinglink/navi/releases/tag/v2.0.0
 [1.2.0]: https://github.com/thisismissinglink/navi/releases/tag/v1.2.0
 [1.1.0]: https://github.com/thisismissinglink/navi/releases/tag/v1.1.0
 [1.0.0]: https://github.com/thisismissinglink/navi/releases/tag/v1.0.0

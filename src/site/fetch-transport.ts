@@ -7,8 +7,21 @@ const DEFAULT_USER_AGENT =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36";
 const DEFAULT_ALLOWED_HOSTS: readonly string[] = ["www.linkedin.com", "linkedin.com"];
 
+export type ProxyFetchFn = (
+  url: string,
+  init: RequestInit,
+  proxy: string,
+) => Promise<Response>;
+
+export interface ProxyRelayConfig {
+  url: string;
+  token?: string;
+}
+
 export interface FetchHttpTransportOptions {
   fetchFn?: typeof fetch;
+  proxyFetch?: ProxyFetchFn;
+  proxyRelay?: ProxyRelayConfig;
   timeoutMs?: number;
   maxBodyBytes?: number;
   allowedHosts?: readonly string[];
@@ -20,9 +33,14 @@ export interface FetchHttpTransportOptions {
  * Enforces HTTPS + host allowlisting, preserves raw Rest.li 2.0 query strings,
  * injects browser-like & session headers, caps timeout and body size, and
  * preserves multi-value Set-Cookie headers for browserless login.
+ *
+ * When a request specifies `proxy`, routes through an injected `proxyFetch`,
+ * an optional HTTPS `proxyRelay` gateway, or falls back to direct `fetchFn`.
  */
 export class FetchHttpTransport implements HttpTransport {
   private readonly fetchFn: typeof fetch;
+  private readonly proxyFetch?: ProxyFetchFn;
+  private readonly proxyRelay?: ProxyRelayConfig;
   private readonly timeoutMs: number;
   private readonly maxBodyBytes: number;
   private readonly allowedHosts: Set<string>;
@@ -30,6 +48,23 @@ export class FetchHttpTransport implements HttpTransport {
 
   constructor(options: FetchHttpTransportOptions = {}) {
     this.fetchFn = options.fetchFn ?? globalThis.fetch.bind(globalThis);
+    if (options.proxyFetch) this.proxyFetch = options.proxyFetch;
+    if (options.proxyRelay) {
+      const relayUrl = options.proxyRelay.url.trim();
+      let parsedRelay: URL;
+      try {
+        parsedRelay = new URL(relayUrl);
+      } catch (error) {
+        throw new LinkError("invalid_request", "proxyRelay url is invalid", { cause: error });
+      }
+      if (parsedRelay.protocol !== "https:" && !(options.allowHttp && parsedRelay.protocol === "http:")) {
+        throw new LinkError("invalid_request", "proxyRelay url must use https");
+      }
+      this.proxyRelay = {
+        url: relayUrl,
+        ...(options.proxyRelay.token?.trim() ? { token: options.proxyRelay.token.trim() } : {}),
+      };
+    }
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
     this.allowHttp = options.allowHttp ?? false;
@@ -77,6 +112,21 @@ export class FetchHttpTransport implements HttpTransport {
         init.body = req.body;
       }
 
+      const proxy = req.proxy?.trim() || "";
+      if (proxy !== "" && this.proxyFetch) {
+        const res = await this.proxyFetch(targetUrl, init, proxy);
+        const body = await readBoundedText(res, this.maxBodyBytes);
+        return {
+          status: res.status,
+          headers: flattenHeaders(res.headers),
+          body,
+        };
+      }
+
+      if (proxy !== "" && this.proxyRelay) {
+        return await this.sendViaRelay(targetUrl, method, headers, req.body, proxy, combinedSignal);
+      }
+
       const res = await this.fetchFn(targetUrl, init);
       const body = await readBoundedText(res, this.maxBodyBytes);
 
@@ -96,6 +146,75 @@ export class FetchHttpTransport implements HttpTransport {
     } finally {
       cleanup();
     }
+  }
+
+  private async sendViaRelay(
+    targetUrl: string,
+    method: string,
+    headers: Headers,
+    body: string | undefined,
+    proxy: string,
+    signal: AbortSignal,
+  ): Promise<SiteResponse> {
+    const relayHeaders: Record<string, string> = {
+      "content-type": "application/json",
+      accept: "application/json",
+    };
+    if (this.proxyRelay?.token) {
+      relayHeaders.authorization = `Bearer ${this.proxyRelay.token}`;
+    }
+    const headerRecord: Record<string, string> = {};
+    headers.forEach((value, key) => {
+      headerRecord[key] = value;
+    });
+
+    const relayRes = await this.fetchFn(this.proxyRelay!.url, {
+      method: "POST",
+      headers: relayHeaders,
+      body: JSON.stringify({
+        method,
+        url: targetUrl,
+        headers: headerRecord,
+        ...(body !== undefined && body !== "" && method !== "GET" && method !== "HEAD"
+          ? { body }
+          : {}),
+        proxy,
+      }),
+      redirect: "manual",
+      signal,
+    });
+
+    const raw = await readBoundedText(relayRes, this.maxBodyBytes);
+    if (!relayRes.ok) {
+      throw new LinkError("upstream_error", `proxy relay failed with HTTP ${relayRes.status}`);
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new LinkError("upstream_error", "proxy relay returned invalid JSON");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new LinkError("upstream_error", "proxy relay returned invalid envelope");
+    }
+    const env = parsed as Record<string, unknown>;
+    const status = typeof env.status === "number" ? env.status : 0;
+    const resBody = typeof env.body === "string" ? env.body : "";
+    const outHeaders: Record<string, string> = {};
+    if (env.headers && typeof env.headers === "object" && !Array.isArray(env.headers)) {
+      for (const [k, v] of Object.entries(env.headers as Record<string, unknown>)) {
+        if (typeof v === "string") {
+          outHeaders[k.toLowerCase()] = v;
+        } else if (Array.isArray(v)) {
+          outHeaders[k.toLowerCase()] = v.map(String).join(", ");
+        }
+      }
+    }
+    if (status < 100 || status > 599) {
+      throw new LinkError("upstream_error", "proxy relay returned invalid status code");
+    }
+    return { status, headers: outHeaders, body: resBody };
   }
 
   private prepareUrl(rawUrl: string, query?: Record<string, string>): string {

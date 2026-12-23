@@ -26,6 +26,8 @@ export interface AccountStore {
     state: DisabledStateRecord | null,
     now: string,
   ): Promise<void>;
+  acquireRefreshLock(id: string, lockUntil: string, now: string): Promise<boolean>;
+  releaseRefreshLock(id: string): Promise<void>;
   setMailCredentials(
     id: string,
     mail: Omit<MailCredentialsRecord, "updatedAt"> | null,

@@ -421,6 +421,34 @@ export class SqlAccountStore implements AccountStore {
     }
   }
 
+  async acquireRefreshLock(id: string, lockUntil: string, now: string): Promise<boolean> {
+    try {
+      const result = await this.db
+        .prepare(
+          `UPDATE accounts
+              SET refresh_lock_until = ?
+            WHERE id = ?
+              AND (refresh_lock_until IS NULL OR refresh_lock_until <= ?)`,
+        )
+        .bind(lockUntil, id, now)
+        .run();
+      return (result.meta?.changes ?? 0) > 0;
+    } catch {
+      throw new NaviError("account_store_error", "could not acquire refresh lock", 500);
+    }
+  }
+
+  async releaseRefreshLock(id: string): Promise<void> {
+    try {
+      await this.db
+        .prepare("UPDATE accounts SET refresh_lock_until = NULL WHERE id = ?")
+        .bind(id)
+        .run();
+    } catch {
+      // Lock expires automatically on TTL if release fails.
+    }
+  }
+
   async setMailCredentials(
     id: string,
     mail: Omit<MailCredentialsRecord, "updatedAt"> | null,

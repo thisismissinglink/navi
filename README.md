@@ -5,7 +5,7 @@
 
   <p>
     <a href="https://github.com/thisismissinglink/navi/actions/workflows/ci.yml"><img src="https://github.com/thisismissinglink/navi/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-    <a href="https://github.com/thisismissinglink/navi/releases/tag/v1.2.0"><img src="https://img.shields.io/github/v/release/thisismissinglink/navi?color=6366F1&label=release" alt="Release" /></a>
+    <a href="https://github.com/thisismissinglink/navi/releases/tag/v2.0.0"><img src="https://img.shields.io/github/v/release/thisismissinglink/navi?color=6366F1&label=release" alt="Release" /></a>
     <img src="https://img.shields.io/badge/TypeScript-100%25-3178C6?logo=typescript&logoColor=white" alt="TypeScript 100%" />
     <img src="https://img.shields.io/badge/dependencies-0-10B981" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/runtime-Edge%20Fetch-0EA5E9" alt="Edge Fetch runtime" />
@@ -78,7 +78,8 @@ CREATE TABLE accounts (
   pending_challenge_expires_at TEXT,
   cooldown_until TEXT,
   disabled_reason TEXT,
-  next_eval_at TEXT
+  next_eval_at TEXT,
+  refresh_lock_until TEXT
 );
 
 CREATE INDEX accounts_enabled ON accounts(enabled);
@@ -174,7 +175,7 @@ Publish rules:
 
 ## HTTP API
 
-All routes except `GET /healthz` require `Authorization: Bearer <NAVI_ADMIN_TOKEN>`.
+All routes except `GET /healthz` and `GET /openapi.json` require `Authorization: Bearer <NAVI_ADMIN_TOKEN>`.
 
 - Error responses follow **RFC 9457 Problem Details** (`application/problem+json; charset=utf-8`) with `type`, `title`, `status`, `code`, `detail`, `instance`, and optional `retry_after`.
 - `401 Unauthorized` includes `WWW-Authenticate: Bearer realm="navi"`.
@@ -185,7 +186,8 @@ All routes except `GET /healthz` require `Authorization: Bearer <NAVI_ADMIN_TOKE
 | Method | Path | Status | Purpose |
 | --- | --- | --- | --- |
 | `GET` | `/healthz` | `200` | Liveness check |
-| `GET` | `/status` | `200` | Account (`total`, `enabled`, `with_totp`, `with_mail`, `pending_challenges`, `in_cooldown`) and valid-session counts |
+| `GET` | `/openapi.json` | `200` | OpenAPI 3.1.0 specification |
+| `GET` | `/status` | `200` | Account (`total`, `enabled`, `with_totp`, `with_mail`, `pending_challenges`, `disabled`, `in_cooldown`) and valid-session counts |
 | `GET` | `/accounts` | `200` | List accounts (metadata only) |
 | `POST` | `/accounts` | `201` | Create an account and encrypt password, optional `totp_secret`, and optional `mail` (`Location: /accounts/{id}`) |
 | `GET` | `/accounts/{id}` | `200` | Account metadata |
@@ -265,22 +267,24 @@ curl -X PATCH "$NAVI_BASE_URL/sessions/acct-01" \
 
 `navi` exposes a Web Standard `fetch` handler and a `scheduled` event handler; it has no runtime-specific packages.
 
-1. Create a SQLite-compatible database and apply [`migrations/`](./migrations/) in order (`0001_session_versions.sql`, `0002_accounts.sql`, `0003_challenges.sql`, `0004_credentials_tables.sql`, `0005_account_disabled.sql`). The session table is safe to apply over an existing `link` pool store.
+1. Create a SQLite-compatible database and apply [`migrations/`](./migrations/) in order (`0001_session_versions.sql` through `0006_refresh_lock.sql`). The session table is safe to apply over an existing `link` pool store.
 2. Bind the database as `DB`. The binding must implement `prepare().bind()/.first()/.all()/.run()` and `batch()` (see [`src/db/types.ts`](./src/db/types.ts)).
 3. Set secrets:
    - `NAVI_ADMIN_TOKEN` — bearer token for the admin API;
    - `NAVI_CREDENTIAL_KEY` — 32 random bytes as base64 or 64 hex chars (for example `openssl rand -base64 32`).
-4. Set `NAVI_REFRESH_ENABLED=true` (or `false` to pause scheduled sweeps) and deploy the fetch/scheduled entrypoint with your edge runtime CLI.
-5. Trigger a one-off refresh of each account, or let the scheduled sweep do it.
+4. Optional per-account proxy egress:
+   - Set `NAVI_PROXY_RELAY_URL` (and optional `NAVI_PROXY_RELAY_TOKEN`) to forward requests for accounts with a configured `proxy` through an HTTPS relay gateway (`POST { method, url, headers, body?, proxy }` → `{ status, headers, body }`), or inject a custom `proxyFetch` via `buildRuntime(env, { proxyFetch })`.
+5. Set `NAVI_REFRESH_ENABLED=true` (or `false` to pause scheduled sweeps) and deploy the fetch/scheduled entrypoint with your edge runtime CLI.
+6. Trigger a one-off refresh of each account, or let the scheduled sweep do it.
 
 The scheduled sweep is sequential and refreshes enabled accounts on the configured cron (`0 */6 * * *` in the deployment config). One failure does not stop the others.
 
 ## Security notes
 
-- The admin API is intended to be private: put it behind a secret path, IP allowlist, or access proxy in addition to the bearer token. Only `GET /healthz` is unauthenticated.
+- The admin API is intended to be private: put it behind a secret path, IP allowlist, or access proxy in addition to the bearer token. Only `GET /healthz` and `GET /openapi.json` are unauthenticated.
 - LinkedIn passwords are encrypted at rest and decrypted only inside a refresh attempt. The encryption key is provided by secret, not stored in the database.
 - Passwords, cookies, tokens, and raw upstream error bodies are never returned by the API or written to logs.
-- `proxy` is stored on the account and included in published session payloads for downstream consumers; the browserless fetch transport itself does not tunnel through a proxy, so login egress is the runtime's network unless a custom transport is supplied.
+- `proxy` is stored on the account and included in published session payloads for downstream consumers. When `NAVI_PROXY_RELAY_URL` or a runtime `proxyFetch` hook is configured, `navi` routes login/validation requests for that account through the configured proxy; otherwise it falls back to direct egress.
 - If credential catalog and session pool share a database, database operators can read the encrypted credential column. Use a separate database or key-management boundary if that threat matters to you.
 - Use accounts you own or are authorized to automate, and comply with LinkedIn's terms. Repeated password logins can trigger checkpoints, CAPTCHAs, MFA prompts, or rate limits.
 

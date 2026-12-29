@@ -1,29 +1,17 @@
 import { NaviError } from "./navi-error.js";
+import {
+  base64OrUrlToBytes,
+  base64ToBytes,
+  bytesToBase64,
+  toArrayBuffer,
+} from "./util/bytes.js";
 
 const KEY_BYTES = 32;
 const IV_BYTES = 12;
 const VERSION = "v1";
 
 const encoder = new TextEncoder();
-
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary);
-}
-
-function base64ToBytes(value: string): Uint8Array {
-  const binary = atob(value);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
-  return out;
-}
-
-function toBuffer(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
-  const out = new Uint8Array(bytes.byteLength);
-  out.set(bytes);
-  return out;
-}
+const decoder = new TextDecoder("utf-8", { fatal: true });
 
 function hexToBytes(value: string): Uint8Array {
   const out = new Uint8Array(value.length / 2);
@@ -32,7 +20,7 @@ function hexToBytes(value: string): Uint8Array {
 }
 
 /**
- * Accepts a 32-byte key encoded as base64 or as 64 hex characters.
+ * Accepts a 32-byte key encoded as base64, base64url, or 64 hex characters.
  * The key is imported as non-extractable AES-GCM.
  */
 export async function importCredentialKey(raw: string): Promise<CryptoKey> {
@@ -44,9 +32,13 @@ export async function importCredentialKey(raw: string): Promise<CryptoKey> {
     bytes = hexToBytes(value);
   } else {
     try {
-      bytes = base64ToBytes(value);
+      bytes = base64OrUrlToBytes(value);
     } catch {
-      throw new NaviError("invalid_key", "NAVI_CREDENTIAL_KEY is not valid base64", 500);
+      throw new NaviError(
+        "invalid_key",
+        "NAVI_CREDENTIAL_KEY is not valid base64 or base64url",
+        500,
+      );
     }
   }
   if (bytes.length !== KEY_BYTES) {
@@ -56,7 +48,7 @@ export async function importCredentialKey(raw: string): Promise<CryptoKey> {
       500,
     );
   }
-  return crypto.subtle.importKey("raw", toBuffer(bytes), { name: "AES-GCM" }, false, [
+  return crypto.subtle.importKey("raw", toArrayBuffer(bytes), { name: "AES-GCM" }, false, [
     "encrypt",
     "decrypt",
   ]);
@@ -108,18 +100,18 @@ export async function decryptSecret(
     iv = base64ToBytes(parts[1] ?? "");
     ciphertext = base64ToBytes(parts[2] ?? "");
   } catch {
-    throw new NaviError("invalid_ciphertext", "stored credential is malformed", 500);
+    throw new NaviError("invalid_ciphertext", "stored ciphertext is malformed", 500);
   }
-  if (iv.length !== IV_BYTES || ciphertext.length <= 16) {
+  if (iv.length !== IV_BYTES || ciphertext.length < 16) {
     throw new NaviError("invalid_ciphertext", "stored credential is malformed", 500);
   }
   try {
     const plaintext = await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: toBuffer(iv), additionalData: encoder.encode(aad) },
+      { name: "AES-GCM", iv: toArrayBuffer(iv), additionalData: encoder.encode(aad) },
       key,
-      toBuffer(ciphertext),
+      toArrayBuffer(ciphertext),
     );
-    return new TextDecoder().decode(plaintext);
+    return decoder.decode(plaintext);
   } catch {
     throw new NaviError("decrypt_failed", "stored credential could not be decrypted", 500);
   }

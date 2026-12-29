@@ -1,14 +1,9 @@
 import { NaviError } from "./navi-error.js";
+import { toArrayBuffer } from "./util/bytes.js";
 
 const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const PERIOD_SECONDS = 30;
 const DIGITS = 6;
-
-function toBuffer(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
-  const out = new Uint8Array(bytes.byteLength);
-  out.set(bytes);
-  return out;
-}
 
 /**
  * Accepts a raw base32 secret or an otpauth:// URI and returns a canonical
@@ -17,12 +12,43 @@ function toBuffer(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
 export function normalizeTotpSecret(raw: string): string {
   let value = (raw ?? "").trim();
   if (/^otpauth:\/\//i.test(value)) {
+    let url: URL;
     try {
-      const url = new URL(value);
-      value = url.searchParams.get("secret") ?? "";
+      url = new URL(value);
     } catch {
       throw new NaviError("invalid_totp_secret", "totp_secret is not a valid otpauth URI", 400);
     }
+    if (url.host.toLowerCase() !== "totp") {
+      throw new NaviError("invalid_totp_secret", "only otpauth://totp URIs are supported", 400);
+    }
+    const algorithm = url.searchParams.get("algorithm");
+    if (algorithm !== null) {
+      const normalizedAlgorithm = algorithm.trim().toUpperCase();
+      if (normalizedAlgorithm !== "SHA1" && normalizedAlgorithm !== "SHA-1") {
+        throw new NaviError(
+          "invalid_totp_secret",
+          "unsupported TOTP algorithm; only SHA1 is supported",
+          400,
+        );
+      }
+    }
+    const digits = url.searchParams.get("digits");
+    if (digits !== null && digits.trim() !== String(DIGITS)) {
+      throw new NaviError(
+        "invalid_totp_secret",
+        "unsupported TOTP digits; only 6 digits are supported",
+        400,
+      );
+    }
+    const period = url.searchParams.get("period");
+    if (period !== null && period.trim() !== String(PERIOD_SECONDS)) {
+      throw new NaviError(
+        "invalid_totp_secret",
+        "unsupported TOTP period; only 30s period is supported",
+        400,
+      );
+    }
+    value = url.searchParams.get("secret") ?? "";
   }
   value = value
     .replace(/[\s-]+/g, "")
@@ -35,6 +61,7 @@ export function normalizeTotpSecret(raw: string): string {
       400,
     );
   }
+  decodeBase32(value);
   return value;
 }
 
@@ -54,6 +81,13 @@ function decodeBase32(secret: string): Uint8Array {
       bytes.push((buffer >>> bits) & 0xff);
     }
   }
+  if (bits > 0 && (buffer & ((1 << bits) - 1)) !== 0) {
+    throw new NaviError(
+      "invalid_totp_secret",
+      "totp_secret contains non-zero trailing base32 bits",
+      400,
+    );
+  }
   if (bytes.length < 10) {
     throw new NaviError("invalid_totp_secret", "totp_secret is too short", 400);
   }
@@ -69,7 +103,7 @@ export async function generateTotp(
   const keyBytes = decodeBase32(normalized);
   const key = await crypto.subtle.importKey(
     "raw",
-    toBuffer(keyBytes),
+    toArrayBuffer(keyBytes),
     { name: "HMAC", hash: "SHA-1" },
     false,
     ["sign"],
@@ -80,7 +114,7 @@ export async function generateTotp(
   view.setUint32(0, Math.floor(counter / 0x100000000), false);
   view.setUint32(4, counter >>> 0, false);
   const signature = new Uint8Array(
-    await crypto.subtle.sign("HMAC", key, toBuffer(counterBytes)),
+    await crypto.subtle.sign("HMAC", key, toArrayBuffer(counterBytes)),
   );
   const offset = (signature[signature.length - 1] ?? 0) & 0x0f;
   const binary =

@@ -4,16 +4,45 @@ import type {
   MailCredentials,
   TlsSocketOpener,
 } from "../contracts.js";
-import { decodeBase64Url, extractLinkedInPin } from "../parser.js";
+import {
+  createTimeoutSignal,
+  DEFAULT_MAIL_TIMEOUT_MS,
+  fetchOAuthAccessToken,
+  MailAuthError,
+  readBoundedText,
+} from "../http-utils.js";
+import { decodeBase64Url, extractLinkedInPin, isLinkedInSender } from "../parser.js";
 import { MAIL_SERVER_PRESETS } from "../presets.js";
-import { ImapMailProvider } from "./imap.js";
 
-const LINKEDIN_SENDER_RE = /linkedin/i;
+interface GmailMessagePart {
+  mimeType?: string;
+  filename?: string;
+  headers?: Array<{ name?: string; value?: string }>;
+  body?: { data?: string };
+  parts?: GmailMessagePart[];
+}
+
+function collectGmailTextParts(part: GmailMessagePart | undefined, out: string[]): void {
+  if (!part) return;
+  const mime = (part.mimeType ?? "").toLowerCase().split(";")[0]?.trim() ?? "";
+
+  if (mime.startsWith("multipart/") || (mime === "" && part.parts && part.parts.length > 0)) {
+    for (const child of part.parts ?? []) {
+      collectGmailTextParts(child, out);
+    }
+    return;
+  }
+
+  if (mime === "text/plain" || mime === "text/html" || (mime === "" && !part.parts?.length)) {
+    if (part.body?.data) {
+      out.push(decodeBase64Url(part.body.data));
+    }
+  }
+}
 
 /**
- * Gmail provider:
- * - Uses Gmail REST API (https://gmail.googleapis.com:443) when OAuth2 credentials are provided.
- * - Falls back to IMAP-over-TLS (imap.gmail.com:993) when an app password is provided.
+ * Gmail REST API provider (`https://gmail.googleapis.com`).
+ * IMAP fallback for app-password accounts is routed by `createMailProvider`.
  */
 export class GmailMailProvider implements EmailCodeProvider {
   readonly provider = "gmail" as const;
@@ -22,96 +51,96 @@ export class GmailMailProvider implements EmailCodeProvider {
 
   constructor(
     private readonly creds: MailCredentials,
-    private readonly openSocket?: TlsSocketOpener,
+    _openSocket?: TlsSocketOpener,
   ) {
     this.host = creds.host || MAIL_SERVER_PRESETS.gmail.host;
     this.port = creds.port || MAIL_SERVER_PRESETS.gmail.port;
   }
 
   async fetchLatestCode(query: FetchCodeQuery): Promise<string | null> {
-    const { auth } = this.creds;
-    if (auth.client_id && auth.client_secret && auth.refresh_token) {
-      return this.fetchViaRest(query);
-    }
-    if (auth.password) {
-      const imap = new ImapMailProvider(
-        "gmail",
-        this.host,
-        this.port,
-        this.creds.email,
-        auth.password,
-        this.openSocket,
-      );
-      return imap.fetchLatestCode(query);
-    }
-    return null;
-  }
-
-  private async fetchViaRest(query: FetchCodeQuery): Promise<string | null> {
     const { client_id, client_secret, refresh_token } = this.creds.auth;
-    if (!client_id || !client_secret || !refresh_token) return null;
+    if (!client_id || !client_secret || !refresh_token || query.signal?.aborted) {
+      return null;
+    }
 
-    const tokenRes = await fetch(
-      MAIL_SERVER_PRESETS.gmail.authUrl ?? "https://oauth2.googleapis.com/token",
-      {
-        method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded" },
-        signal: query.signal,
-        body: new URLSearchParams({
-          client_id,
-          client_secret,
-          refresh_token,
-          grant_type: "refresh_token",
-        }).toString(),
-      },
-    );
-    if (!tokenRes.ok) return null;
-    const tokenData = (await tokenRes.json()) as { access_token?: string };
-    if (!tokenData.access_token) return null;
+    const tokenUrl = MAIL_SERVER_PRESETS.gmail.authUrl ?? "https://oauth2.googleapis.com/token";
+    const accessToken = await fetchOAuthAccessToken({
+      cacheKey: `gmail:${this.creds.email}:${client_id}:${refresh_token}`,
+      tokenUrl,
+      body: new URLSearchParams({
+        client_id,
+        client_secret,
+        refresh_token,
+        grant_type: "refresh_token",
+      }),
+      signal: query.signal,
+    });
 
     const headers = {
-      authorization: `Bearer ${tokenData.access_token}`,
+      authorization: `Bearer ${accessToken}`,
       accept: "application/json",
     };
     const baseApi =
       MAIL_SERVER_PRESETS.gmail.apiUrl ?? "https://gmail.googleapis.com/gmail/v1/users/me/messages";
     const afterSec = Math.floor((query.since.getTime() - 60_000) / 1000);
-    const listRes = await fetch(
+
+    const listData = await this.fetchJson<{ messages?: Array<{ id?: string }> }>(
       `${baseApi}?maxResults=5&q=${encodeURIComponent(`from:linkedin after:${afterSec}`)}`,
-      { method: "GET", headers, signal: query.signal },
+      headers,
+      query.signal,
     );
-    if (!listRes.ok) return null;
-    const listData = (await listRes.json()) as { messages?: Array<{ id?: string }> };
+    if (!listData) return null;
+
+    const sinceCutoff = query.since.getTime() - 5_000;
 
     for (const msg of listData.messages ?? []) {
-      if (!msg.id) continue;
-      const msgRes = await fetch(`${baseApi}/${encodeURIComponent(msg.id)}?format=full`, {
-        method: "GET",
-        headers,
-        signal: query.signal,
-      });
-      if (!msgRes.ok) continue;
-      const full = (await msgRes.json()) as {
+      if (!msg.id || query.signal?.aborted) continue;
+      const full = await this.fetchJson<{
+        internalDate?: string;
         snippet?: string;
-        payload?: {
-          headers?: Array<{ name?: string; value?: string }>;
-          body?: { data?: string };
-          parts?: Array<{ body?: { data?: string } }>;
-        };
-      };
+        payload?: GmailMessagePart;
+      }>(`${baseApi}/${encodeURIComponent(msg.id)}?format=full`, headers, query.signal);
+      if (!full) continue;
+
+      if (full.internalDate !== undefined) {
+        const ts = Number(full.internalDate);
+        if (Number.isFinite(ts) && ts < sinceCutoff) continue;
+      }
+
       const from =
         full.payload?.headers?.find((h) => h.name?.toLowerCase() === "from")?.value ?? "";
-      if (from && !LINKEDIN_SENDER_RE.test(from)) continue;
+      if (!isLinkedInSender(from)) continue;
+
       const subject =
         full.payload?.headers?.find((h) => h.name?.toLowerCase() === "subject")?.value ?? "";
       const chunks = [subject, full.snippet ?? ""];
-      if (full.payload?.body?.data) chunks.push(decodeBase64Url(full.payload.body.data));
-      for (const part of full.payload?.parts ?? []) {
-        if (part.body?.data) chunks.push(decodeBase64Url(part.body.data));
-      }
+      collectGmailTextParts(full.payload, chunks);
+
       const pin = extractLinkedInPin(chunks.join("\n"));
       if (pin) return pin;
     }
     return null;
+  }
+
+  private async fetchJson<T>(
+    url: string,
+    headers: Record<string, string>,
+    outerSignal?: AbortSignal,
+  ): Promise<T | null> {
+    const { signal, cleanup } = createTimeoutSignal(outerSignal, DEFAULT_MAIL_TIMEOUT_MS);
+    try {
+      const res = await fetch(url, { method: "GET", headers, signal });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        if (res.status === 403) {
+          throw new MailAuthError("Gmail API rejected credentials", res.status);
+        }
+        return null;
+      }
+      const text = await readBoundedText(res);
+      return JSON.parse(text) as T;
+    } finally {
+      cleanup();
+    }
   }
 }

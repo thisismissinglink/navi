@@ -1,4 +1,5 @@
 import { NaviError } from "../navi-error.js";
+import { hasControlChars, isValidPublicHost, parseSafeUrl } from "../net/url-guard.js";
 import type {
   EmailCodeProvider,
   FetchCodeQuery,
@@ -7,6 +8,7 @@ import type {
   MailProviderId,
   TlsSocketOpener,
 } from "./contracts.js";
+import { abortableSleep, MailAuthError } from "./http-utils.js";
 import { isMailProviderId, MAIL_SERVER_PRESETS } from "./presets.js";
 import { GmailMailProvider } from "./providers/gmail.js";
 import { HttpInboxProvider } from "./providers/http.js";
@@ -15,6 +17,7 @@ import { JmapMailProvider } from "./providers/jmap.js";
 import { OutlookMailProvider } from "./providers/outlook.js";
 
 export * from "./contracts.js";
+export { MailAuthError } from "./http-utils.js";
 export * from "./parser.js";
 export * from "./presets.js";
 
@@ -24,20 +27,109 @@ function optStr(obj: Record<string, unknown>, key: string, max = 2048): string |
   if (typeof val !== "string" || val.length > max) {
     throw new NaviError("invalid_mail_config", `mail.${key} must be a string`, 400);
   }
-  return val.trim();
+  if (hasControlChars(val)) {
+    throw new NaviError(
+      "invalid_mail_config",
+      `mail.${key} contains invalid control characters`,
+      400,
+    );
+  }
+  const trimmed = val.trim();
+  return trimmed === "" ? undefined : trimmed;
 }
 
-function validateHttpsUrl(raw: string, field: string): string {
-  let u: URL;
-  try {
-    u = new URL(raw);
-  } catch {
-    throw new NaviError("invalid_mail_config", `mail.${field} must be a valid URL`, 400);
+function validateHttpsUrl(raw: string, field: string): URL {
+  const parsed = parseSafeUrl(raw);
+  if (!parsed) {
+    throw new NaviError("invalid_mail_config", `mail.${field} must be a valid public https URL`, 400);
   }
-  if (u.protocol !== "https:") {
-    throw new NaviError("invalid_mail_config", `mail.${field} must use https`, 400);
+  return parsed;
+}
+
+function validateEmailAddress(email: string | undefined): string {
+  if (!email || /\s/.test(email)) {
+    throw new NaviError("invalid_mail_config", "mail.email must be a valid email address", 400);
   }
-  return u.toString();
+  const parts = email.split("@");
+  if (parts.length !== 2) {
+    throw new NaviError("invalid_mail_config", "mail.email must be a valid email address", 400);
+  }
+  const [local, domain] = parts;
+  if (!local || !domain || /[<>\\,"']/.test(local) || !isValidPublicHost(domain)) {
+    throw new NaviError("invalid_mail_config", "mail.email must be a valid email address", 400);
+  }
+  return email;
+}
+
+function hasOAuth2Credentials(auth: MailAuthSecret): boolean {
+  return Boolean(auth.client_id && auth.client_secret && auth.refresh_token);
+}
+
+function validateProviderAuth(
+  provider: MailProviderId,
+  auth: MailAuthSecret,
+  hasExplicitHost: boolean,
+): void {
+  const hasOAuth = hasOAuth2Credentials(auth);
+  const hasAnyOAuthField = Boolean(auth.client_id || auth.client_secret || auth.refresh_token);
+  if (hasAnyOAuthField && !hasOAuth) {
+    throw new NaviError(
+      "invalid_mail_config",
+      "mail OAuth2 requires client_id, client_secret, and refresh_token",
+      400,
+    );
+  }
+
+  switch (provider) {
+    case "gmail":
+    case "outlook":
+      if (!hasOAuth && !auth.password) {
+        throw new NaviError(
+          "invalid_mail_config",
+          `mail.${provider} requires OAuth2 (client_id + client_secret + refresh_token) or password`,
+          400,
+        );
+      }
+      return;
+    case "fastmail":
+      if (!auth.token && !auth.password) {
+        throw new NaviError(
+          "invalid_mail_config",
+          "mail.fastmail requires token (JMAP) or password (IMAP)",
+          400,
+        );
+      }
+      return;
+    case "yahoo":
+    case "icloud":
+    case "zoho":
+      if (!auth.password) {
+        throw new NaviError(
+          "invalid_mail_config",
+          `mail.${provider} requires password for IMAP authentication`,
+          400,
+        );
+      }
+      return;
+    case "jmap":
+      if (!auth.token || (!auth.session_url && !hasExplicitHost)) {
+        throw new NaviError(
+          "invalid_mail_config",
+          "mail.jmap requires token and session_url (or host)",
+          400,
+        );
+      }
+      return;
+    case "http":
+      if (!auth.url && !hasExplicitHost) {
+        throw new NaviError(
+          "invalid_mail_config",
+          "mail.http requires url (or host)",
+          400,
+        );
+      }
+      return;
+  }
 }
 
 /** Validates and normalizes incoming mail credentials against server presets. */
@@ -57,14 +149,17 @@ export function parseMailCredentialsInput(raw: unknown): MailCredentials {
   const provider: MailProviderId = providerRaw;
   const preset = MAIL_SERVER_PRESETS[provider];
 
-  const email = optStr(obj, "email", 320);
-  if (!email || !email.includes("@")) {
-    throw new NaviError("invalid_mail_config", "mail.email must be a valid email address", 400);
+  const email = validateEmailAddress(optStr(obj, "email", 320));
+
+  const explicitHost = optStr(obj, "host", 255);
+  if (explicitHost !== undefined && !isValidPublicHost(explicitHost)) {
+    throw new NaviError("invalid_mail_config", "mail.host must be a valid public hostname", 400);
   }
 
-  let host = optStr(obj, "host", 255) ?? preset.host;
+  let host = explicitHost ?? preset.host;
   let port = preset.port;
-  if (obj.port !== undefined) {
+  const hasExplicitPort = obj.port !== undefined;
+  if (hasExplicitPort) {
     if (
       typeof obj.port !== "number" ||
       !Number.isInteger(obj.port) ||
@@ -91,34 +186,26 @@ export function parseMailCredentialsInput(raw: unknown): MailCredentials {
   if (clientSecret) auth.client_secret = clientSecret;
   if (refreshToken) auth.refresh_token = refreshToken;
   if (url) {
-    auth.url = validateHttpsUrl(url, "url");
-    if (!optStr(obj, "host", 255)) {
-      const parsed = new URL(auth.url);
+    const parsed = validateHttpsUrl(url, "url");
+    auth.url = parsed.toString();
+    if (provider === "http" && !explicitHost) {
       host = parsed.hostname;
-      if (parsed.port) port = Number(parsed.port);
+      if (!hasExplicitPort) port = parsed.port ? Number(parsed.port) : 443;
     }
   }
   if (sessionUrl) {
-    auth.session_url = validateHttpsUrl(sessionUrl, "session_url");
-    if (!optStr(obj, "host", 255)) {
-      const parsed = new URL(auth.session_url);
+    const parsed = validateHttpsUrl(sessionUrl, "session_url");
+    auth.session_url = parsed.toString();
+    if ((provider === "jmap" || provider === "fastmail") && !explicitHost) {
       host = parsed.hostname;
-      if (parsed.port) port = Number(parsed.port);
+      if (!hasExplicitPort) port = parsed.port ? Number(parsed.port) : 443;
     }
   }
 
-  const hasAuth = Boolean(
-    auth.password ||
-      auth.token ||
-      (auth.client_id && auth.client_secret && auth.refresh_token) ||
-      auth.url,
-  );
-  if (!hasAuth) {
-    throw new NaviError(
-      "invalid_mail_config",
-      "mail requires password, token, OAuth2 (client_id + client_secret + refresh_token), or url",
-      400,
-    );
+  validateProviderAuth(provider, auth, explicitHost !== undefined);
+
+  if (!isValidPublicHost(host)) {
+    throw new NaviError("invalid_mail_config", "mail.host must be a valid public hostname", 400);
   }
 
   return { provider, email, host, port, auth };
@@ -130,8 +217,28 @@ export function createMailProvider(
 ): EmailCodeProvider {
   switch (creds.provider) {
     case "gmail":
+      if (creds.auth.password && !hasOAuth2Credentials(creds.auth)) {
+        return new ImapMailProvider(
+          "gmail",
+          creds.host,
+          creds.port,
+          creds.email,
+          creds.auth.password,
+          openSocket,
+        );
+      }
       return new GmailMailProvider(creds, openSocket);
     case "outlook":
+      if (creds.auth.password && !hasOAuth2Credentials(creds.auth)) {
+        return new ImapMailProvider(
+          "outlook",
+          creds.host,
+          creds.port,
+          creds.email,
+          creds.auth.password,
+          openSocket,
+        );
+      }
       return new OutlookMailProvider(creds, openSocket);
     case "fastmail":
       if (creds.auth.token) {
@@ -173,13 +280,18 @@ export async function pollEmailCode(
   const delayMs = Math.max(0, options.delayMs ?? 3500);
 
   for (let i = 0; i < attempts; i++) {
+    if (query.signal?.aborted) return null;
     if (i > 0 && delayMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      await abortableSleep(delayMs, query.signal);
+      if (query.signal?.aborted) return null;
     }
     try {
       const code = await provider.fetchLatestCode(query);
       if (code) return code;
-    } catch {
+    } catch (error) {
+      if (error instanceof MailAuthError || query.signal?.aborted) {
+        return null;
+      }
       // Transient mail-server failure: retry on next poll attempt.
     }
   }

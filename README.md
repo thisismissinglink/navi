@@ -5,7 +5,7 @@
 
   <p>
     <a href="https://github.com/thisismissinglink/navi/actions/workflows/ci.yml"><img src="https://github.com/thisismissinglink/navi/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-    <a href="https://github.com/thisismissinglink/navi/releases/tag/v2.0.0"><img src="https://img.shields.io/github/v/release/thisismissinglink/navi?color=6366F1&label=release" alt="Release" /></a>
+    <a href="https://github.com/thisismissinglink/navi/releases/tag/v2.1.0"><img src="https://img.shields.io/github/v/release/thisismissinglink/navi?color=6366F1&label=release" alt="Release" /></a>
     <img src="https://img.shields.io/badge/TypeScript-100%25-3178C6?logo=typescript&logoColor=white" alt="TypeScript 100%" />
     <img src="https://img.shields.io/badge/dependencies-0-10B981" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/runtime-Edge%20Fetch-0EA5E9" alt="Edge Fetch runtime" />

@@ -642,7 +642,11 @@ export class LinkedInAuthenticator implements SiteAuthenticator {
           );
         }
         const nextPath = safePath(nextUrl).toLowerCase();
-        if (jarHasSession(jar) && !RESTRICTION_OR_AUTH_PATH_RE.test(nextPath)) {
+        if (
+          jarHasSession(jar) &&
+          jar.getUnquoted("JSESSIONID") !== "" &&
+          !RESTRICTION_OR_AUTH_PATH_RE.test(nextPath)
+        ) {
           return {
             res: { status: 200, headers: res.headers, body: "" },
             url: nextUrl,

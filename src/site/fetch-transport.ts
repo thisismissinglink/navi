@@ -115,6 +115,9 @@ export class FetchHttpTransport implements HttpTransport {
 
       const proxy = req.proxy?.trim() || "";
       if (proxy !== "" && this.proxyFetch) {
+        if (!isValidProxyUrl(proxy)) {
+          throw new LinkError("invalid_request", "proxy URL is invalid or unsafe");
+        }
         const res = await this.proxyFetch(targetUrl, init, proxy);
         const body = await readBoundedText(res, this.maxBodyBytes);
         const setCookies = extractSetCookies(res.headers);

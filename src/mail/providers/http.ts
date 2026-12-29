@@ -4,6 +4,7 @@ import {
   DEFAULT_MAIL_TIMEOUT_MS,
   MailAuthError,
   readBoundedText,
+  safeMailFetch,
 } from "../http-utils.js";
 import { extractLinkedInPin, isLinkedInSender } from "../parser.js";
 
@@ -75,7 +76,7 @@ export class HttpInboxProvider implements EmailCodeProvider {
     const { signal, cleanup } = createTimeoutSignal(query.signal, DEFAULT_MAIL_TIMEOUT_MS);
     let text: string;
     try {
-      const res = await fetch(target.toString(), { method: "GET", headers, signal });
+      const res = await safeMailFetch(target.toString(), { method: "GET", headers, signal });
       if (!res.ok) {
         await res.body?.cancel().catch(() => {});
         if (res.status === 401 || res.status === 403) {

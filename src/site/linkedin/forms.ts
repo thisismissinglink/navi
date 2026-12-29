@@ -20,7 +20,7 @@ export function visibleText(html: string): string {
 
 export function attr(tag: string, name: string): string {
   const re = new RegExp(
-    `\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`,
+    `(?:^|[\\s"'/])${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]*?)(?=\\s|\\/>|>|$))`,
     "i",
   );
   const m = re.exec(tag);

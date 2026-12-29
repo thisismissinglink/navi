@@ -7,6 +7,7 @@ import type {
 import {
   createTimeoutSignal,
   DEFAULT_MAIL_TIMEOUT_MS,
+  evictOAuthToken,
   fetchOAuthAccessToken,
   MailAuthError,
   readBoundedText,
@@ -63,23 +64,37 @@ export class GmailMailProvider implements EmailCodeProvider {
       return null;
     }
 
+    const cacheKey = `gmail:${this.creds.email}:${client_id}:${refresh_token}`;
     const tokenUrl = MAIL_SERVER_PRESETS.gmail.authUrl ?? "https://oauth2.googleapis.com/token";
+    const tokenBody = new URLSearchParams({
+      client_id,
+      client_secret,
+      refresh_token,
+      grant_type: "refresh_token",
+    });
+
     const accessToken = await fetchOAuthAccessToken({
-      cacheKey: `gmail:${this.creds.email}:${client_id}:${refresh_token}`,
+      cacheKey,
       tokenUrl,
-      body: new URLSearchParams({
-        client_id,
-        client_secret,
-        refresh_token,
-        grant_type: "refresh_token",
-      }),
+      body: tokenBody,
       signal: query.signal,
     });
 
-    const headers = {
+    const headers: Record<string, string> = {
       authorization: `Bearer ${accessToken}`,
       accept: "application/json",
     };
+    const refreshAuth = async (): Promise<void> => {
+      evictOAuthToken(cacheKey);
+      const freshToken = await fetchOAuthAccessToken({
+        cacheKey,
+        tokenUrl,
+        body: tokenBody,
+        signal: query.signal,
+      });
+      headers.authorization = `Bearer ${freshToken}`;
+    };
+
     const baseApi =
       MAIL_SERVER_PRESETS.gmail.apiUrl ?? "https://gmail.googleapis.com/gmail/v1/users/me/messages";
     const afterSec = Math.floor((query.since.getTime() - 60_000) / 1000);
@@ -88,6 +103,7 @@ export class GmailMailProvider implements EmailCodeProvider {
       `${baseApi}?maxResults=5&q=${encodeURIComponent(`from:linkedin after:${afterSec}`)}`,
       headers,
       query.signal,
+      refreshAuth,
     );
     if (!listData) return null;
 
@@ -99,7 +115,7 @@ export class GmailMailProvider implements EmailCodeProvider {
         internalDate?: string;
         snippet?: string;
         payload?: GmailMessagePart;
-      }>(`${baseApi}/${encodeURIComponent(msg.id)}?format=full`, headers, query.signal);
+      }>(`${baseApi}/${encodeURIComponent(msg.id)}?format=full`, headers, query.signal, refreshAuth);
       if (!full) continue;
 
       if (full.internalDate !== undefined) {
@@ -126,21 +142,33 @@ export class GmailMailProvider implements EmailCodeProvider {
     url: string,
     headers: Record<string, string>,
     outerSignal?: AbortSignal,
+    refreshAuth?: () => Promise<void>,
   ): Promise<T | null> {
-    const { signal, cleanup } = createTimeoutSignal(outerSignal, DEFAULT_MAIL_TIMEOUT_MS);
-    try {
-      const res = await fetch(url, { method: "GET", headers, signal });
-      if (!res.ok) {
-        await res.body?.cancel().catch(() => {});
-        if (res.status === 403) {
-          throw new MailAuthError("Gmail API rejected credentials", res.status);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let retryWithFreshToken = false;
+      const { signal, cleanup } = createTimeoutSignal(outerSignal, DEFAULT_MAIL_TIMEOUT_MS);
+      try {
+        const res = await fetch(url, { method: "GET", headers, signal });
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => {});
+          if (res.status === 401 && attempt === 0 && refreshAuth) {
+            retryWithFreshToken = true;
+          } else if (res.status === 401 || res.status === 403) {
+            throw new MailAuthError("Gmail API rejected credentials", res.status);
+          } else {
+            return null;
+          }
+        } else {
+          const text = await readBoundedText(res);
+          return JSON.parse(text) as T;
         }
-        return null;
+      } finally {
+        cleanup();
       }
-      const text = await readBoundedText(res);
-      return JSON.parse(text) as T;
-    } finally {
-      cleanup();
+      if (retryWithFreshToken && refreshAuth) {
+        await refreshAuth();
+      }
     }
+    return null;
   }
 }

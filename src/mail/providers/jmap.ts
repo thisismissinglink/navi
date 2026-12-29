@@ -10,6 +10,7 @@ import {
   DEFAULT_MAIL_TIMEOUT_MS,
   MailAuthError,
   readBoundedText,
+  safeMailFetch,
 } from "../http-utils.js";
 import { extractLinkedInPin, isLinkedInSender } from "../parser.js";
 
@@ -68,6 +69,7 @@ export class JmapMailProvider implements EmailCodeProvider {
     const session = await this.resolveSession(authHeaders, query.signal);
     if (!session) return null;
 
+    const sessionHost = parseSafeUrl(this.sessionUrl)?.hostname ?? this.host;
     const sinceCutoff = query.since.getTime() - 5_000;
     const afterIso = new Date(query.since.getTime() - 60_000).toISOString();
 
@@ -76,38 +78,44 @@ export class JmapMailProvider implements EmailCodeProvider {
       methodResponses?: Array<[string, Record<string, unknown>, string]>;
     };
     try {
-      const rpcRes = await fetch(session.apiUrl, {
-        method: "POST",
-        headers: { ...authHeaders, "content-type": "application/json" },
-        signal,
-        body: JSON.stringify({
-          using: ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
-          methodCalls: [
-            [
-              "Email/query",
-              {
-                accountId: session.accountId,
-                filter: { from: "linkedin", after: afterIso },
-                sort: [{ property: "receivedAt", isAscending: false }],
-                limit: 5,
-              },
-              "q1",
+      const rpcRes = await safeMailFetch(
+        session.apiUrl,
+        {
+          method: "POST",
+          headers: { ...authHeaders, "content-type": "application/json" },
+          signal,
+          body: JSON.stringify({
+            using: ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            methodCalls: [
+              [
+                "Email/query",
+                {
+                  accountId: session.accountId,
+                  filter: { from: "linkedin", after: afterIso },
+                  sort: [{ property: "receivedAt", isAscending: false }],
+                  limit: 5,
+                },
+                "q1",
+              ],
+              [
+                "Email/get",
+                {
+                  accountId: session.accountId,
+                  "#ids": { resultOf: "q1", name: "Email/query", path: "/ids" },
+                  properties: ["from", "subject", "receivedAt", "preview", "bodyValues"],
+                  fetchTextBodyValues: true,
+                  fetchHTMLBodyValues: true,
+                  maxBodyValueBytes: 131072,
+                },
+                "g1",
+              ],
             ],
-            [
-              "Email/get",
-              {
-                accountId: session.accountId,
-                "#ids": { resultOf: "q1", name: "Email/query", path: "/ids" },
-                properties: ["from", "subject", "receivedAt", "preview", "bodyValues"],
-                fetchTextBodyValues: true,
-                fetchHTMLBodyValues: true,
-                maxBodyValueBytes: 131072,
-              },
-              "g1",
-            ],
-          ],
-        }),
-      });
+          }),
+        },
+        {
+          validateRedirectUrl: (nextUrl) => isAllowedApiHost(sessionHost, nextUrl.hostname),
+        },
+      );
 
       if (!rpcRes.ok) {
         await rpcRes.body?.cancel().catch(() => {});
@@ -186,11 +194,18 @@ export class JmapMailProvider implements EmailCodeProvider {
 
     const { signal, cleanup } = createTimeoutSignal(outerSignal, DEFAULT_MAIL_TIMEOUT_MS);
     try {
-      const sessionRes = await fetch(this.sessionUrl, {
-        method: "GET",
-        headers: authHeaders,
-        signal,
-      });
+      const sessionRes = await safeMailFetch(
+        this.sessionUrl,
+        {
+          method: "GET",
+          headers: authHeaders,
+          signal,
+        },
+        {
+          validateRedirectUrl: (nextUrl) =>
+            isAllowedApiHost(parsedSessionUrl.hostname, nextUrl.hostname),
+        },
+      );
       if (!sessionRes.ok) {
         await sessionRes.body?.cancel().catch(() => {});
         if (sessionRes.status === 401 || sessionRes.status === 403) {

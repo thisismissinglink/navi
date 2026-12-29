@@ -1,6 +1,9 @@
+import { parseSafeUrl } from "../net/url-guard.js";
+
 export const DEFAULT_MAIL_TIMEOUT_MS = 15_000;
 export const MAX_MAIL_BODY_BYTES = 1024 * 1024;
 const MAX_OAUTH_TOKEN_CACHE_ENTRIES = 64;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 interface CachedOAuthToken {
   accessToken: string;
@@ -44,7 +47,9 @@ export function createTimeoutSignal(
   timer = setTimeout(() => {
     timer = undefined;
     if (outer) outer.removeEventListener("abort", onOuterAbort);
-    controller.abort(new Error("Mail request timed out"));
+    const err = new Error("Mail request timed out");
+    err.name = "TimeoutError";
+    controller.abort(err);
   }, Math.max(1, timeoutMs));
 
   if (outer) {
@@ -119,6 +124,97 @@ export async function readBoundedText(
     offset += chunk.byteLength;
   }
   return new TextDecoder().decode(combined);
+}
+
+export interface SafeMailFetchOptions {
+  validateRedirectUrl?: (nextUrl: URL) => boolean;
+  maxRedirects?: number;
+}
+
+/**
+ * Performs a `fetch` with `redirect: "manual"`, validating redirect targets
+ * via `parseSafeUrl` and an optional `validateRedirectUrl` hook, cancelling
+ * intermediate response bodies, and stripping `Authorization` on cross-origin hops.
+ */
+export async function safeMailFetch(
+  url: string,
+  init: RequestInit,
+  options?: SafeMailFetchOptions,
+): Promise<Response> {
+  const maxRedirects = options?.maxRedirects ?? 3;
+  let currentUrl = parseSafeUrl(url);
+  if (!currentUrl) {
+    throw new Error("Unsafe or invalid mail URL");
+  }
+
+  let currentMethod = (init.method ?? "GET").toUpperCase();
+  let currentBody = init.body;
+  const currentHeaders = new Headers(init.headers);
+
+  for (let redirects = 0; ; redirects++) {
+    const reqInit: RequestInit = {
+      ...init,
+      method: currentMethod,
+      headers: currentHeaders,
+      redirect: "manual",
+    };
+    if (currentBody !== undefined && currentMethod !== "GET" && currentMethod !== "HEAD") {
+      reqInit.body = currentBody;
+    } else {
+      delete reqInit.body;
+    }
+
+    const res = await fetch(currentUrl.toString(), reqInit);
+    if (!REDIRECT_STATUSES.has(res.status)) {
+      return res;
+    }
+
+    const location = res.headers.get("location");
+    if (!location) {
+      return res;
+    }
+
+    await res.body?.cancel().catch(() => {});
+
+    if (redirects >= maxRedirects) {
+      throw new Error(`Mail request exceeded maximum redirects (${maxRedirects})`);
+    }
+
+    let resolvedLocation: string;
+    try {
+      resolvedLocation = new URL(location, currentUrl).toString();
+    } catch {
+      throw new Error("Mail redirect location is invalid");
+    }
+
+    const nextUrl = parseSafeUrl(resolvedLocation);
+    if (!nextUrl) {
+      throw new Error("Unsafe mail redirect target");
+    }
+    if (options?.validateRedirectUrl && !options.validateRedirectUrl(nextUrl)) {
+      throw new Error("Mail redirect target rejected");
+    }
+
+    if (nextUrl.origin !== currentUrl.origin) {
+      currentHeaders.delete("authorization");
+    }
+
+    if (
+      res.status === 303 ||
+      ((res.status === 301 || res.status === 302) && currentMethod === "POST")
+    ) {
+      currentMethod = "GET";
+      currentBody = undefined;
+      currentHeaders.delete("content-type");
+    }
+
+    currentUrl = nextUrl;
+  }
+}
+
+/** Evicts a cached OAuth2 access token so the next fetch refreshes it. */
+export function evictOAuthToken(cacheKey: string): void {
+  oauthTokenCache.delete(cacheKey);
 }
 
 /** Fetches and caches an OAuth2 access token, throwing `MailAuthError` on permanent failures. */

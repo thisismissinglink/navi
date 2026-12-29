@@ -8,10 +8,12 @@ import type {
 import { decodeMimeBody, extractLinkedInPin, isLinkedInSender } from "../parser.js";
 
 const encoder = new TextEncoder();
+const decoder = new TextDecoder();
 const IMAP_TIMEOUT_MS = 12_000;
 const MAX_IMAP_RESPONSE_BYTES = 256 * 1024;
 const MAX_IMAP_LINE_BYTES = 64 * 1024;
 const MAX_IMAP_LITERAL_BYTES = 8 * 1024 * 1024;
+const MAX_MULTIPART_DEPTH = 5;
 const IMAP_MONTHS = [
   "Jan",
   "Feb",
@@ -35,9 +37,10 @@ function escapeImapString(value: string): string {
 }
 
 function formatImapSinceDate(date: Date): string {
-  const day = String(date.getUTCDate()).padStart(2, "0");
-  const month = IMAP_MONTHS[date.getUTCMonth()] ?? "Jan";
-  const year = date.getUTCFullYear();
+  const shifted = new Date(date.getTime() - 86_400_000);
+  const day = String(shifted.getUTCDate()).padStart(2, "0");
+  const month = IMAP_MONTHS[shifted.getUTCMonth()] ?? "Jan";
+  const year = shifted.getUTCFullYear();
   return `${day}-${month}-${year}`;
 }
 
@@ -226,7 +229,7 @@ class ImapSession {
             throw new Error("IMAP literal size exceeds limit");
           }
           literalRemaining = litSize;
-          inLineContinuation = false;
+          inLineContinuation = litSize === 0;
           continue;
         }
 
@@ -276,37 +279,66 @@ interface ParsedImapMessage {
   bodyText: string;
 }
 
-function decodeMultipartOrSingleBody(rawBody: string, topEncoding: string): string {
+function sliceUtf8Bytes(str: string, byteLength: number): string {
+  if (byteLength <= 0) return "";
+  const bytes = encoder.encode(str);
+  if (bytes.byteLength <= byteLength) return str;
+  return decoder.decode(bytes.subarray(0, byteLength));
+}
+
+function decodeMultipartOrSingleBody(
+  rawBody: string,
+  topEncoding: string,
+  depth = 0,
+  knownBoundary?: string,
+): string {
   const topEnc = topEncoding.trim().toLowerCase();
   if (topEnc === "quoted-printable" || topEnc === "base64") {
     return decodeMimeBody(rawBody, topEnc);
   }
 
-  // Handle multipart/* bodies where individual MIME parts carry their own headers.
-  const boundaryMatch = /^\s*--([^\r\n]+)\r?\n/m.exec(rawBody);
-  if (boundaryMatch?.[1] && /content-type:/i.test(rawBody)) {
-    const delimiter = `--${boundaryMatch[1].replace(/--$/, "")}`;
-    const rawParts = rawBody.split(delimiter);
-    const decodedChunks: string[] = [];
+  if (depth < MAX_MULTIPART_DEPTH) {
+    // Handle multipart/* bodies where individual MIME parts carry their own headers.
+    const boundaryMatch = knownBoundary ? null : /^\s*--([^\r\n]+)\r?\n/m.exec(rawBody);
+    const boundary = knownBoundary ?? boundaryMatch?.[1]?.replace(/--$/, "");
+    if (boundary && /content-type:/i.test(rawBody)) {
+      const delimiter = `--${boundary}`;
+      const rawParts = rawBody.split(delimiter);
+      const decodedChunks: string[] = [];
 
-    for (const part of rawParts) {
-      const cleaned = part.replace(/^\r?\n/, "");
-      if (!cleaned || cleaned.startsWith("--")) continue;
-      const sepMatch = /\r?\n\r?\n/.exec(cleaned);
-      if (!sepMatch || sepMatch.index === undefined) continue;
+      for (const part of rawParts) {
+        const cleaned = part.replace(/^\r?\n/, "");
+        if (!cleaned || cleaned.startsWith("--")) continue;
+        const sepMatch = /\r?\n\r?\n/.exec(cleaned);
+        if (!sepMatch || sepMatch.index === undefined) continue;
 
-      const partHeaders = cleaned.slice(0, sepMatch.index).replace(/\r?\n[ \t]+/g, " ");
-      const partBody = cleaned.slice(sepMatch.index + sepMatch[0].length);
-      const ctMatch = /^content-type:\s*([^;\r\n]+)/im.exec(partHeaders);
-      const mimeType = (ctMatch?.[1] ?? "text/plain").trim().toLowerCase();
-      if (mimeType !== "text/plain" && mimeType !== "text/html") continue;
+        const partHeaders = cleaned.slice(0, sepMatch.index).replace(/\r?\n[ \t]+/g, " ");
+        const partBody = cleaned.slice(sepMatch.index + sepMatch[0].length);
+        const ctMatch = /^content-type:\s*([^;\r\n]+)/im.exec(partHeaders);
+        const mimeType = (ctMatch?.[1] ?? "text/plain").trim().toLowerCase();
+        const cteMatch = /^content-transfer-encoding:\s*([^\r\n]+)/im.exec(partHeaders);
 
-      const cteMatch = /^content-transfer-encoding:\s*([^\r\n]+)/im.exec(partHeaders);
-      decodedChunks.push(decodeMimeBody(partBody, cteMatch?.[1]));
-    }
+        if (mimeType.startsWith("multipart/")) {
+          const boundaryParam = /;\s*boundary\s*=\s*(?:"([^"]+)"|([^\s;]+))/i.exec(partHeaders);
+          const nestedBoundary = boundaryParam?.[1] ?? boundaryParam?.[2];
+          const nested = decodeMultipartOrSingleBody(
+            partBody,
+            cteMatch?.[1] ?? "",
+            depth + 1,
+            nestedBoundary,
+          );
+          if (nested) decodedChunks.push(nested);
+          continue;
+        }
 
-    if (decodedChunks.length > 0) {
-      return decodedChunks.join("\n");
+        if (mimeType !== "text/plain" && mimeType !== "text/html") continue;
+
+        decodedChunks.push(decodeMimeBody(partBody, cteMatch?.[1]));
+      }
+
+      if (decodedChunks.length > 0) {
+        return decodedChunks.join("\n");
+      }
     }
   }
 
@@ -314,43 +346,78 @@ function decodeMultipartOrSingleBody(rawBody: string, topEncoding: string): stri
 }
 
 function parseImapFetchResponse(response: string): ParsedImapMessage {
-  let from = "";
-  let subject = "";
-  let date = "";
-  let contentTransferEncoding = "";
-
-  const headerStartRe = /BODY\[HEADER\.FIELDS\s*\([^)]*\)\]\s*(?:\{\d+\}\+?\r\n|")/i;
-  const headerStart = headerStartRe.exec(response);
-  if (headerStart && headerStart.index !== undefined) {
-    const afterPrefix = response.slice(headerStart.index + headerStart[0].length);
-    const headerEndIdx = afterPrefix.indexOf("\r\n\r\n");
-    const rawHeaders = headerEndIdx !== -1 ? afterPrefix.slice(0, headerEndIdx) : afterPrefix;
-    const unfolded = rawHeaders.replace(/\r\n[ \t]+/g, " ");
-
-    from = /^from:\s*(.+)$/im.exec(unfolded)?.[1]?.trim() ?? "";
-    subject = /^subject:\s*(.+)$/im.exec(unfolded)?.[1]?.trim() ?? "";
-    date = /^date:\s*(.+)$/im.exec(unfolded)?.[1]?.trim() ?? "";
-    contentTransferEncoding =
-      /^content-transfer-encoding:\s*(.+)$/im.exec(unfolded)?.[1]?.trim() ?? "";
-  }
-
+  let rawHeaders = "";
   let bodyRaw = "";
-  const textStartRe = /BODY\[TEXT\]\s*(?:\{\d+\}\+?\r\n|"((?:\\.|[^"\\])*)"|NIL)/i;
-  const textMatch = textStartRe.exec(response);
-  if (textMatch && textMatch.index !== undefined) {
-    if (textMatch[1] !== undefined) {
-      bodyRaw = textMatch[1].replace(/\\"/g, '"').replace(/\\\\/g, "\\");
-    } else if (!textMatch[0].toUpperCase().endsWith("NIL")) {
-      let rest = response.slice(textMatch.index + textMatch[0].length);
+  let hasHeaders = false;
+  let hasBody = false;
+
+  const itemRe = /BODY\[(HEADER\.FIELDS\s*\([^)]*\)|TEXT)\]\s*/gi;
+  let cursor = 0;
+
+  for (;;) {
+    itemRe.lastIndex = cursor;
+    const itemMatch = itemRe.exec(response);
+    if (!itemMatch || itemMatch.index === undefined) break;
+
+    const kind = (itemMatch[1] ?? "").toUpperCase();
+    const isHeader = kind.startsWith("HEADER.FIELDS");
+    const valueStart = itemMatch.index + itemMatch[0].length;
+    const afterItem = response.slice(valueStart);
+
+    let extracted = "";
+    let nextCursor = valueStart;
+
+    const litMatch = /^\{(\d+)\}\+?\r\n/.exec(afterItem);
+    if (litMatch?.[1]) {
+      const litBytes = Number(litMatch[1]);
+      const payloadStart = valueStart + litMatch[0].length;
+      const payloadRest = response.slice(payloadStart);
+      extracted = sliceUtf8Bytes(payloadRest, litBytes);
+      nextCursor = payloadStart + extracted.length;
+    } else if (afterItem.startsWith('"')) {
+      const quotedMatch = /^"((?:\\.|[^"\\])*)"/.exec(afterItem);
+      if (quotedMatch && quotedMatch[1] !== undefined) {
+        extracted = quotedMatch[1].replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+        nextCursor = valueStart + quotedMatch[0].length;
+      }
+    } else if (/^NIL(?=$|[\s)])/i.test(afterItem)) {
+      extracted = "";
+      nextCursor = valueStart + 3;
+    } else if (isHeader) {
+      const headerEndIdx = afterItem.indexOf("\r\n\r\n");
+      extracted = headerEndIdx !== -1 ? afterItem.slice(0, headerEndIdx) : afterItem;
+      nextCursor = valueStart + extracted.length;
+    } else {
+      let rest = afterItem;
       const nextItemIdx = rest.search(/\sBODY\[HEADER\.FIELDS\s*\(/i);
       if (nextItemIdx !== -1) {
         rest = rest.slice(0, nextItemIdx);
       } else {
-        rest = rest.replace(/\)\r\nA\d+ (?:OK|NO|BAD)[^\r\n]*\r\n?$/i, "");
+        rest = rest.replace(/(?:\s+UID\s+\d+)?\)\r\nA\d+ (?:OK|NO|BAD)[^\r\n]*\r\n?$/i, "");
       }
-      bodyRaw = rest;
+      extracted = rest;
+      nextCursor = valueStart + rest.length;
     }
+
+    if (isHeader && !hasHeaders) {
+      const headerEndIdx = extracted.indexOf("\r\n\r\n");
+      rawHeaders = headerEndIdx !== -1 ? extracted.slice(0, headerEndIdx) : extracted;
+      hasHeaders = true;
+    } else if (!isHeader && !hasBody) {
+      bodyRaw = extracted;
+      hasBody = true;
+    }
+
+    cursor = Math.max(nextCursor, valueStart);
+    if (hasHeaders && hasBody) break;
   }
+
+  const unfolded = rawHeaders.replace(/\r\n[ \t]+/g, " ");
+  const from = /^from:\s*(.+)$/im.exec(unfolded)?.[1]?.trim() ?? "";
+  const subject = /^subject:\s*(.+)$/im.exec(unfolded)?.[1]?.trim() ?? "";
+  const date = /^date:\s*(.+)$/im.exec(unfolded)?.[1]?.trim() ?? "";
+  const contentTransferEncoding =
+    /^content-transfer-encoding:\s*(.+)$/im.exec(unfolded)?.[1]?.trim() ?? "";
 
   return {
     from,

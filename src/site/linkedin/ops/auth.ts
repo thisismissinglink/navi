@@ -46,9 +46,9 @@ function extractMe(res: SiteResponse) {
 
   const summary = mp ? miniProfileSummary(mp, byUrn) : null;
   const plainId =
-    data.plainId !== undefined
+    data.plainId != null
       ? String(data.plainId)
-      : payload.plainId !== undefined
+      : payload.plainId != null
         ? String(payload.plainId)
         : "";
   const memberId = summary?.member_id || plainId;
@@ -79,29 +79,30 @@ function extractMe(res: SiteResponse) {
   };
 }
 
-export const authOperations: SiteOperation[] = [
-  {
-    name: "auth.me",
-    auth: "user",
-    description: "Fetch the authenticated LinkedIn member's profile summary and fsd_profile_urn.",
-    buildRequest: buildAuthRequest,
-    parseResponse: (res) => extractMe(res),
+export const meOperation: SiteOperation = {
+  name: "auth.me",
+  auth: "user",
+  description: "Fetch the authenticated LinkedIn member's profile summary and fsd_profile_urn.",
+  buildRequest: buildAuthRequest,
+  parseResponse: (res) => extractMe(res),
+};
+
+export const validateOperation: SiteOperation = {
+  name: "auth.validate",
+  auth: "user",
+  description: "Validate that the supplied LinkedIn session credentials are active.",
+  buildRequest: buildAuthRequest,
+  parseResponse: (res) => {
+    const me = extractMe(res);
+    return {
+      valid: true,
+      authenticated: true,
+      member_id: me.member_id,
+      fsd_profile_urn: me.fsd_profile_urn,
+      public_identifier: me.public_identifier,
+      full_name: me.full_name,
+    };
   },
-  {
-    name: "auth.validate",
-    auth: "user",
-    description: "Validate that the supplied LinkedIn session credentials are active.",
-    buildRequest: buildAuthRequest,
-    parseResponse: (res) => {
-      const me = extractMe(res);
-      return {
-        valid: true,
-        authenticated: true,
-        member_id: me.member_id,
-        fsd_profile_urn: me.fsd_profile_urn,
-        public_identifier: me.public_identifier,
-        full_name: me.full_name,
-      };
-    },
-  },
-];
+};
+
+export const authOperations: SiteOperation[] = [meOperation, validateOperation];

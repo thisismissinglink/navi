@@ -1,4 +1,5 @@
 import { LinkError } from "../errors.js";
+import { hasHeaderUnsafeChars, isValidProxyUrl, parseSafeUrl } from "../net/url-guard.js";
 import type { HttpTransport, SiteRequest, SiteResponse } from "./contracts.js";
 
 const DEFAULT_TIMEOUT_MS = 20_000;
@@ -48,26 +49,26 @@ export class FetchHttpTransport implements HttpTransport {
 
   constructor(options: FetchHttpTransportOptions = {}) {
     this.fetchFn = options.fetchFn ?? globalThis.fetch.bind(globalThis);
+    this.allowHttp = options.allowHttp ?? false;
     if (options.proxyFetch) this.proxyFetch = options.proxyFetch;
     if (options.proxyRelay) {
-      const relayUrl = options.proxyRelay.url.trim();
-      let parsedRelay: URL;
-      try {
-        parsedRelay = new URL(relayUrl);
-      } catch (error) {
-        throw new LinkError("invalid_request", "proxyRelay url is invalid", { cause: error });
+      const parsedRelay = parseSafeUrl(options.proxyRelay.url, {
+        allowHttp: this.allowHttp,
+      });
+      if (!parsedRelay) {
+        throw new LinkError("invalid_request", "proxyRelay url is invalid or unsafe");
       }
-      if (parsedRelay.protocol !== "https:" && !(options.allowHttp && parsedRelay.protocol === "http:")) {
-        throw new LinkError("invalid_request", "proxyRelay url must use https");
+      const token = options.proxyRelay.token?.trim();
+      if (token && hasHeaderUnsafeChars(token)) {
+        throw new LinkError("invalid_request", "proxyRelay token contains invalid characters");
       }
       this.proxyRelay = {
-        url: relayUrl,
-        ...(options.proxyRelay.token?.trim() ? { token: options.proxyRelay.token.trim() } : {}),
+        url: parsedRelay.toString(),
+        ...(token ? { token } : {}),
       };
     }
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
-    this.allowHttp = options.allowHttp ?? false;
 
     if (this.timeoutMs <= 0) {
       throw new LinkError("invalid_request", "transport timeoutMs must be positive");
@@ -116,9 +117,11 @@ export class FetchHttpTransport implements HttpTransport {
       if (proxy !== "" && this.proxyFetch) {
         const res = await this.proxyFetch(targetUrl, init, proxy);
         const body = await readBoundedText(res, this.maxBodyBytes);
+        const setCookies = extractSetCookies(res.headers);
         return {
           status: res.status,
-          headers: flattenHeaders(res.headers),
+          headers: flattenHeaders(res.headers, setCookies),
+          setCookies,
           body,
         };
       }
@@ -129,18 +132,27 @@ export class FetchHttpTransport implements HttpTransport {
 
       const res = await this.fetchFn(targetUrl, init);
       const body = await readBoundedText(res, this.maxBodyBytes);
+      const setCookies = extractSetCookies(res.headers);
 
       return {
         status: res.status,
-        headers: flattenHeaders(res.headers),
+        headers: flattenHeaders(res.headers, setCookies),
+        setCookies,
         body,
       };
     } catch (error) {
       if (error instanceof LinkError) {
         throw error;
       }
-      if (didTimeout() || isAbortError(error) || signal?.aborted) {
+      if (didTimeout()) {
         throw new LinkError("upstream_timeout", "upstream request timed out", { cause: error });
+      }
+      if (signal?.aborted || isAbortError(error)) {
+        const msg =
+          error instanceof Error && error.name === "TimeoutError"
+            ? "upstream request timed out"
+            : "upstream request aborted";
+        throw new LinkError("upstream_timeout", msg, { cause: error });
       }
       throw new LinkError("upstream_error", "upstream request failed", { cause: error });
     } finally {
@@ -156,6 +168,10 @@ export class FetchHttpTransport implements HttpTransport {
     proxy: string,
     signal: AbortSignal,
   ): Promise<SiteResponse> {
+    if (!isValidProxyUrl(proxy)) {
+      throw new LinkError("invalid_request", "proxy URL is invalid or unsafe");
+    }
+
     const relayHeaders: Record<string, string> = {
       "content-type": "application/json",
       accept: "application/json",
@@ -199,22 +215,58 @@ export class FetchHttpTransport implements HttpTransport {
       throw new LinkError("upstream_error", "proxy relay returned invalid envelope");
     }
     const env = parsed as Record<string, unknown>;
-    const status = typeof env.status === "number" ? env.status : 0;
-    const resBody = typeof env.body === "string" ? env.body : "";
-    const outHeaders: Record<string, string> = {};
-    if (env.headers && typeof env.headers === "object" && !Array.isArray(env.headers)) {
-      for (const [k, v] of Object.entries(env.headers as Record<string, unknown>)) {
-        if (typeof v === "string") {
-          outHeaders[k.toLowerCase()] = v;
-        } else if (Array.isArray(v)) {
-          outHeaders[k.toLowerCase()] = v.map(String).join(", ");
+    if (
+      typeof env.status !== "number" ||
+      !Number.isInteger(env.status) ||
+      env.status < 100 ||
+      env.status > 599
+    ) {
+      throw new LinkError("upstream_error", "proxy relay returned invalid status code");
+    }
+    if (typeof env.body !== "string") {
+      throw new LinkError("upstream_error", "proxy relay returned invalid body");
+    }
+
+    const hasExplicitSetCookies = Array.isArray(env.setCookies);
+    const setCookies: string[] = [];
+    if (hasExplicitSetCookies) {
+      for (const item of env.setCookies as unknown[]) {
+        if (typeof item === "string" && item !== "") {
+          setCookies.push(item);
         }
       }
     }
-    if (status < 100 || status > 599) {
-      throw new LinkError("upstream_error", "proxy relay returned invalid status code");
+
+    const outHeaders: Record<string, string> = {};
+    if (env.headers && typeof env.headers === "object" && !Array.isArray(env.headers)) {
+      for (const [k, v] of Object.entries(env.headers as Record<string, unknown>)) {
+        const lower = k.toLowerCase();
+        let val: string | null = null;
+        if (typeof v === "string") {
+          val = v;
+          if (!hasExplicitSetCookies && lower === "set-cookie" && v !== "") {
+            setCookies.push(v);
+          }
+        } else if (Array.isArray(v)) {
+          const items = v.map(String);
+          val = items.join(", ");
+          if (!hasExplicitSetCookies && lower === "set-cookie") {
+            for (const item of items) {
+              if (item !== "") setCookies.push(item);
+            }
+          }
+        }
+        if (val !== null) {
+          outHeaders[lower] = outHeaders[lower] ? `${outHeaders[lower]}, ${val}` : val;
+        }
+      }
     }
-    return { status, headers: outHeaders, body: resBody };
+
+    if (setCookies.length > 0 && !outHeaders["set-cookie"]) {
+      outHeaders["set-cookie"] = setCookies.join(", ");
+    }
+
+    return { status: env.status, headers: outHeaders, setCookies, body: env.body };
   }
 
   private prepareUrl(rawUrl: string, query?: Record<string, string>): string {
@@ -245,43 +297,90 @@ export class FetchHttpTransport implements HttpTransport {
       return trimmed;
     }
 
+    const extra = new URLSearchParams();
     for (const [k, v] of Object.entries(query)) {
-      parsed.searchParams.set(k, v);
+      extra.set(k, v);
     }
-    return parsed.toString();
+    const extraStr = extra.toString();
+    if (extraStr === "") {
+      return trimmed;
+    }
+
+    const hashIdx = trimmed.indexOf("#");
+    const base = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+    const hash = hashIdx >= 0 ? trimmed.slice(hashIdx) : "";
+    const sep = !base.includes("?")
+      ? "?"
+      : base.endsWith("?") || base.endsWith("&")
+        ? ""
+        : "&";
+    return `${base}${sep}${extraStr}${hash}`;
   }
+}
+
+function resolveEffectiveUserAgent(req: SiteRequest): string {
+  if (req.headers) {
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (k.toLowerCase() === "user-agent" && v.trim() !== "") {
+        return v.trim();
+      }
+    }
+  }
+  if (req.auth?.userAgent && req.auth.userAgent.trim() !== "") {
+    return req.auth.userAgent.trim();
+  }
+  return DEFAULT_USER_AGENT;
+}
+
+function isDesktopChromeAgent(userAgent: string): boolean {
+  return (
+    /Chrome\//i.test(userAgent) &&
+    !/CFNetwork|LinkedIn\/|Mobile|Android|iPhone|iPad|Darwin/i.test(userAgent)
+  );
+}
+
+function validateCookieToken(name: string, value: string): string {
+  const trimmed = value.trim();
+  if (hasHeaderUnsafeChars(trimmed) || trimmed.includes(";")) {
+    throw new LinkError("invalid_session", `${name} contains invalid characters`);
+  }
+  return trimmed;
 }
 
 function buildHeaders(req: SiteRequest): Headers {
   const h = new Headers();
-  h.set("user-agent", DEFAULT_USER_AGENT);
+  const effectiveUa = resolveEffectiveUserAgent(req);
+  h.set("user-agent", effectiveUa);
   h.set("accept", "*/*");
   h.set("accept-language", "en-US,en;q=0.9");
-  h.set("sec-ch-ua", `"Chromium";v="154", "Not:A-Brand";v="99", "Google Chrome";v="154"`);
-  h.set("sec-ch-ua-mobile", "?0");
-  h.set("sec-ch-ua-platform", `"Linux"`);
-  h.set("sec-fetch-dest", "empty");
-  h.set("sec-fetch-mode", "cors");
-  h.set("sec-fetch-site", "same-origin");
+
+  if (isDesktopChromeAgent(effectiveUa)) {
+    h.set("sec-ch-ua", `"Chromium";v="154", "Not:A-Brand";v="99", "Google Chrome";v="154"`);
+    h.set("sec-ch-ua-mobile", "?0");
+    h.set("sec-ch-ua-platform", `"Linux"`);
+    h.set("sec-fetch-dest", "empty");
+    h.set("sec-fetch-mode", "cors");
+    h.set("sec-fetch-site", "same-origin");
+  }
 
   if (req.auth) {
-    const liAt = req.auth.liAt.trim();
-    const cleanJsessionId = stripQuotes(req.auth.jsessionid.trim());
+    const liAt = validateCookieToken("li_at", req.auth.liAt);
+    const cleanJsessionId = validateCookieToken(
+      "JSESSIONID",
+      stripQuotes(req.auth.jsessionid.trim()),
+    );
     if (liAt === "" || cleanJsessionId === "") {
       throw new LinkError(
         "invalid_session",
         "auth credentials require non-empty li_at and JSESSIONID",
       );
     }
-    if (req.auth.userAgent && req.auth.userAgent.trim() !== "") {
-      h.set("user-agent", req.auth.userAgent.trim());
-    }
     const parts = [`li_at=${liAt}`, `JSESSIONID="${cleanJsessionId}"`];
     if (req.auth.bcookie && req.auth.bcookie.trim() !== "") {
-      parts.push(`bcookie=${req.auth.bcookie.trim()}`);
+      parts.push(`bcookie=${validateCookieToken("bcookie", req.auth.bcookie)}`);
     }
     if (req.auth.bscookie && req.auth.bscookie.trim() !== "") {
-      parts.push(`bscookie=${req.auth.bscookie.trim()}`);
+      parts.push(`bscookie=${validateCookieToken("bscookie", req.auth.bscookie)}`);
     }
     h.set("cookie", parts.join("; "));
     h.set("csrf-token", cleanJsessionId);
@@ -296,7 +395,19 @@ function buildHeaders(req: SiteRequest): Headers {
   return h;
 }
 
-function flattenHeaders(headers: Headers): Record<string, string> {
+function extractSetCookies(headers: Headers): string[] {
+  const getSetCookie = (headers as Headers & { getSetCookie?: () => string[] }).getSetCookie;
+  if (typeof getSetCookie === "function") {
+    const list = getSetCookie.call(headers);
+    if (Array.isArray(list)) {
+      return list.filter((s) => typeof s === "string" && s !== "");
+    }
+  }
+  const single = headers.get("set-cookie");
+  return single !== null && single !== "" ? [single] : [];
+}
+
+function flattenHeaders(headers: Headers, setCookies: string[]): Record<string, string> {
   const out: Record<string, string> = {};
   headers.forEach((value, key) => {
     const lower = key.toLowerCase();
@@ -304,18 +415,8 @@ function flattenHeaders(headers: Headers): Record<string, string> {
     out[lower] = value;
   });
 
-  const getSetCookie = (headers as Headers & { getSetCookie?: () => string[] }).getSetCookie;
-  if (typeof getSetCookie === "function") {
-    const list = getSetCookie.call(headers);
-    if (Array.isArray(list) && list.length > 0) {
-      out["set-cookie"] = list.join(", ");
-      return out;
-    }
-  }
-
-  const single = headers.get("set-cookie");
-  if (single !== null && single !== "") {
-    out["set-cookie"] = single;
+  if (setCookies.length > 0) {
+    out["set-cookie"] = setCookies.join(", ");
   }
   return out;
 }
@@ -339,6 +440,7 @@ export async function readBoundedBytes(
   if (contentLengthHeader) {
     const declared = Number(contentLengthHeader);
     if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel().catch(() => {});
       onTooLarge();
     }
   }
@@ -354,6 +456,7 @@ export async function readBoundedBytes(
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  let readerCanceled = false;
 
   try {
     while (true) {
@@ -362,11 +465,17 @@ export async function readBoundedBytes(
       if (!value || value.byteLength === 0) continue;
       total += value.byteLength;
       if (total > maxBytes) {
+        readerCanceled = true;
         await reader.cancel().catch(() => {});
         onTooLarge();
       }
       chunks.push(value);
     }
+  } catch (error) {
+    if (!readerCanceled) {
+      await reader.cancel().catch(() => {});
+    }
+    throw error;
   } finally {
     reader.releaseLock();
   }
@@ -392,15 +501,19 @@ export function createTimedSignal(
 
   const timer = setTimeout(() => {
     timedOut = true;
-    controller.abort(new Error("request timeout"));
+    const err = new Error("request timeout");
+    err.name = "TimeoutError";
+    controller.abort(err);
   }, timeoutMs);
 
   const onOuterAbort = () => {
+    clearTimeout(timer);
     controller.abort(outer?.reason);
   };
 
   if (outer) {
     if (outer.aborted) {
+      clearTimeout(timer);
       controller.abort(outer.reason);
     } else {
       outer.addEventListener("abort", onOuterAbort, { once: true });

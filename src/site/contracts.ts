@@ -1,9 +1,7 @@
 /**
  * Pure contracts isolating all outbound contact with an upstream site
- * (HTTP transport, media relay, site operations, provider registry, and authentication).
+ * (HTTP transport, site operations, and authentication).
  */
-
-export type SiteAuthMode = "none" | "pool" | "user";
 
 export interface SiteCredentials {
   liAt: string;
@@ -26,6 +24,7 @@ export interface SiteRequest {
 export interface SiteResponse {
   status: number;
   headers: Record<string, string>;
+  setCookies?: string[];
   body: string;
 }
 
@@ -39,17 +38,10 @@ export interface SiteContext {
 
 export interface SiteOperation {
   name: string;
-  auth: SiteAuthMode;
+  auth: "none" | "pool" | "user";
   description: string;
   buildRequest(params: Record<string, unknown>, ctx: SiteContext): SiteRequest;
   parseResponse(res: SiteResponse, params: Record<string, unknown>, ctx: SiteContext): unknown;
-}
-
-export interface SiteProvider {
-  readonly name: string;
-  readonly baseUrl: string;
-  getOperation(name: string): SiteOperation | undefined;
-  listOperations(): SiteOperation[];
 }
 
 export interface LoginCredentials {
@@ -65,20 +57,71 @@ export interface LoginResult {
   result: string;
 }
 
+export type ChallengeType =
+  | "2fa"
+  | "email"
+  | "sms"
+  | "in_app"
+  | "captcha"
+  | "unknown";
+
+/** Alias preserved for backward compatibility. */
+export type ChallengeKind = ChallengeType;
+
+export interface ChallengeState {
+  version: 1;
+  kind: ChallengeType;
+  rawType?: string;
+  pageUrl: string;
+  actionUrl: string;
+  method: "POST";
+  fields: Record<string, string>;
+  cookies: Record<string, string>;
+  codeField: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export type AuthFlowResult =
+  | {
+      status: "success";
+      credentials: SiteCredentials;
+      account: Record<string, unknown>;
+      result: string;
+    }
+  | {
+      status: "challenge";
+      challenge: ChallengeState;
+      message: string;
+    };
+
+export interface DeviceCookies {
+  bcookie?: string;
+  bscookie?: string;
+}
+
+export interface AuthenticateOptions {
+  pending?: ChallengeState;
+  code?: string;
+  totpSecret?: string;
+  poll?: boolean;
+  device?: DeviceCookies;
+  now?: () => Date;
+}
+
+/** Alias preserved for backward compatibility. */
+export type AuthOptions = AuthenticateOptions;
+
 export interface SiteAuthenticator {
   login(input: LoginCredentials, signal?: AbortSignal): Promise<LoginResult>;
+  authenticate(
+    input: LoginCredentials,
+    options?: AuthenticateOptions,
+    signal?: AbortSignal,
+  ): Promise<AuthFlowResult>;
   validate(
     credentials: SiteCredentials,
     proxy?: string,
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>>;
-}
-
-export interface MediaResponse {
-  body: Uint8Array;
-  contentType: string;
-}
-
-export interface MediaRelay {
-  fetch(rawUrl: string, signal?: AbortSignal): Promise<MediaResponse>;
 }

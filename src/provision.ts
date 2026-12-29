@@ -6,7 +6,7 @@ import {
   mailAad,
   totpAad,
 } from "./crypto.js";
-import type { AccountRecord } from "./accounts/types.js";
+import type { AccountRecord, AccountRefreshUpdate } from "./accounts/types.js";
 import type { AccountStore } from "./accounts/store.js";
 import {
   type MailAuthSecret,
@@ -15,17 +15,19 @@ import {
   type TlsSocketOpener,
 } from "./mail/index.js";
 import { NaviError, toNaviError, toStoredError } from "./navi-error.js";
-import type { PublishResult, Session } from "./sessions/types.js";
-import type { SqlSessionStore } from "./sessions/sql.js";
-import type { SiteCredentials } from "./site/contracts.js";
+import type { SessionStore } from "./sessions/store.js";
+import type { PublishResult, StoredSession } from "./sessions/types.js";
+import type {
+  AuthFlowResult,
+  AuthOptions,
+  ChallengeKind,
+  ChallengeState,
+  SiteAuthenticator,
+  SiteCredentials,
+} from "./site/contracts.js";
 import {
   type AccountDisabledReason,
   AccountRestrictedError,
-  type AuthFlowResult,
-  type AuthOptions,
-  type ChallengeKind,
-  type ChallengeState,
-  type LinkedInAuthenticator,
 } from "./site/linkedin/authenticator.js";
 
 const REFRESH_LOCK_TTL_MS = 2 * 60 * 1000;
@@ -40,8 +42,8 @@ const DEFAULT_NEXT_EVAL_MS: Record<AccountDisabledReason, number> = {
 
 export interface ProvisionDeps {
   accounts: AccountStore;
-  sessions: SqlSessionStore;
-  authenticator: LinkedInAuthenticator;
+  sessions: SessionStore;
+  authenticator: SiteAuthenticator;
   key: CryptoKey;
   now?: () => Date;
   openSocket?: TlsSocketOpener;
@@ -104,6 +106,22 @@ export interface ResolveChallengeInput {
   poll?: boolean;
 }
 
+class AccountCooldownError extends NaviError {
+  constructor(
+    readonly nextEvalAt: string,
+    readonly disabledReason: string | undefined,
+    retryAfter: number | undefined,
+  ) {
+    const reasonPrefix = disabledReason ? `${disabledReason}; ` : "";
+    super(
+      "account_cooldown",
+      `${reasonPrefix}next evaluation scheduled for ${nextEvalAt}`,
+      429,
+      retryAfter,
+    );
+  }
+}
+
 function nowDate(deps: ProvisionDeps): Date {
   return deps.now?.() ?? new Date();
 }
@@ -121,8 +139,8 @@ function sessionIdFor(account: AccountRecord): string {
   return String(account.id);
 }
 
-function buildSession(account: AccountRecord, credentials: SiteCredentials): Session {
-  const session: Session = {
+function buildSession(account: AccountRecord, credentials: SiteCredentials): StoredSession {
+  const session: StoredSession = {
     id: sessionIdFor(account),
     li_at: credentials.liAt,
     jsessionid: credentials.jsessionid,
@@ -135,7 +153,7 @@ function buildSession(account: AccountRecord, credentials: SiteCredentials): Ses
   return session;
 }
 
-function sessionToCredentials(session: Session): SiteCredentials {
+function sessionToCredentials(session: StoredSession): SiteCredentials {
   const creds: SiteCredentials = {
     liAt: session.li_at,
     jsessionid: session.jsessionid,
@@ -166,11 +184,40 @@ function computeNextEvalAt(error: AccountRestrictedError, now: Date): string {
   return new Date(now.getTime() + delayMs).toISOString();
 }
 
+async function acquireOwnedRefreshLock(deps: ProvisionDeps, accountId: number): Promise<string> {
+  const lockStart = nowDate(deps);
+  const lockStartIso = lockStart.toISOString();
+  const lockUntil = new Date(lockStart.getTime() + REFRESH_LOCK_TTL_MS).toISOString();
+  const locked = await deps.accounts.acquireRefreshLock(accountId, lockUntil, lockStartIso);
+  if (!locked) {
+    const existing = await deps.accounts.get(accountId);
+    if (!existing) throw new NaviError("account_not_found", "account not found", 404);
+    throw new NaviError("refresh_in_progress", "account refresh is already in progress", 409);
+  }
+  return lockUntil;
+}
+
+async function applyBestEffortRefreshUpdate(
+  deps: ProvisionDeps,
+  accountId: number,
+  patch: AccountRefreshUpdate,
+  nowIso: string,
+  markLockReleased: () => void,
+): Promise<void> {
+  try {
+    await deps.accounts.updateAfterRefresh(accountId, patch, nowIso);
+    if (patch.releaseLockUntil !== undefined) markLockReleased();
+  } catch {
+    // A bookkeeping failure must not hide the provisioning outcome.
+  }
+}
+
 async function handleFlowOutcome(
   deps: ProvisionDeps,
   account: AccountRecord,
   flow: AuthFlowResult,
-  nowIso: string,
+  lockUntil: string,
+  markLockReleased: () => void,
 ): Promise<RefreshOutcome> {
   if (flow.status === "challenge") {
     const encrypted = await encryptSecret(
@@ -178,20 +225,23 @@ async function handleFlowOutcome(
       JSON.stringify(flow.challenge),
       challengeAad(account.id),
     );
-    await deps.accounts.setPendingChallenge(
+    const doneIso = nowDate(deps).toISOString();
+    await deps.accounts.updateAfterRefresh(
       account.id,
       {
-        encrypted,
-        type: flow.challenge.kind,
-        expiresAt: flow.challenge.expiresAt,
+        lastRefreshAt: doneIso,
+        lastError: `login_challenge (${flow.challenge.kind}): ${flow.message}`.slice(0, 300),
+        pendingChallenge: {
+          encrypted,
+          type: flow.challenge.kind,
+          expiresAt: flow.challenge.expiresAt,
+        },
+        disabledState: null,
+        releaseLockUntil: lockUntil,
       },
-      nowIso,
+      doneIso,
     );
-    await deps.accounts.markRefresh(
-      account.id,
-      { ok: false, error: `login_challenge (${flow.challenge.kind}): ${flow.message}`.slice(0, 300) },
-      nowIso,
-    );
+    markLockReleased();
     return {
       status: "challenge",
       account_id: account.id,
@@ -209,13 +259,34 @@ async function handleFlowOutcome(
     published = await deps.sessions.publish([buildSession(account, flow.credentials)]);
   } catch (error) {
     const navi = toNaviError(error);
-    await deps.accounts.markRefresh(account.id, { ok: false, error: toStoredError(navi) }, nowIso);
+    const errIso = nowDate(deps).toISOString();
+    await applyBestEffortRefreshUpdate(
+      deps,
+      account.id,
+      {
+        lastRefreshAt: errIso,
+        lastError: toStoredError(navi),
+        releaseLockUntil: lockUntil,
+      },
+      errIso,
+      markLockReleased,
+    );
     throw navi;
   }
 
-  await deps.accounts.setPendingChallenge(account.id, null, nowIso);
-  await deps.accounts.setDisabledState(account.id, null, nowIso);
-  await deps.accounts.markRefresh(account.id, { ok: true }, nowIso);
+  const doneIso = nowDate(deps).toISOString();
+  await deps.accounts.updateAfterRefresh(
+    account.id,
+    {
+      lastRefreshAt: doneIso,
+      lastError: null,
+      pendingChallenge: null,
+      disabledState: null,
+      releaseLockUntil: lockUntil,
+    },
+    doneIso,
+  );
+  markLockReleased();
   return {
     status: "refreshed",
     account_id: account.id,
@@ -223,6 +294,169 @@ async function handleFlowOutcome(
     validation: validationSummary(flow.account),
     published,
   };
+}
+
+async function refreshLockedAccount(
+  deps: ProvisionDeps,
+  account: AccountRecord,
+  lockUntil: string,
+  options: RefreshOptions,
+  markLockReleased: () => void,
+): Promise<RefreshOutcome> {
+  const checkNow = nowDate(deps);
+  const checkNowIso = checkNow.toISOString();
+
+  if (!options.force && isAwaitingReevaluation(account, checkNowIso)) {
+    const nextEvalAt = effectiveNextEvalAt(account)!;
+    const untilMs = Date.parse(nextEvalAt);
+    const retryAfter = Number.isFinite(untilMs)
+      ? Math.max(1, Math.ceil((untilMs - checkNow.getTime()) / 1000))
+      : undefined;
+    throw new AccountCooldownError(nextEvalAt, account.disabledReason, retryAfter);
+  }
+
+  const existing = await deps.sessions.getValid(sessionIdFor(account));
+
+  if (!options.force && existing) {
+    let validated: Record<string, unknown> | null = null;
+    try {
+      validated = await deps.authenticator.validate(
+        sessionToCredentials(existing),
+        account.proxy ?? existing.proxy,
+      );
+    } catch {
+      // Existing session is no longer accepted by LinkedIn; fall through to login.
+    }
+
+    if (validated !== null) {
+      let published: PublishResult;
+      try {
+        published = await deps.sessions.publish([existing]);
+      } catch (error) {
+        const navi = toNaviError(error);
+        const errIso = nowDate(deps).toISOString();
+        await applyBestEffortRefreshUpdate(
+          deps,
+          account.id,
+          {
+            lastRefreshAt: errIso,
+            lastError: toStoredError(navi),
+            releaseLockUntil: lockUntil,
+          },
+          errIso,
+          markLockReleased,
+        );
+        throw navi;
+      }
+
+      const doneIso = nowDate(deps).toISOString();
+      await deps.accounts.updateAfterRefresh(
+        account.id,
+        {
+          lastRefreshAt: doneIso,
+          lastError: null,
+          pendingChallenge: null,
+          disabledState: null,
+          releaseLockUntil: lockUntil,
+        },
+        doneIso,
+      );
+      markLockReleased();
+      return {
+        status: "kept",
+        account_id: account.id,
+        session_id: sessionIdFor(account),
+        validation: validationSummary(validated),
+        published,
+      };
+    }
+  }
+
+  let flow: AuthFlowResult;
+  try {
+    const password = await decryptSecret(deps.key, account.passwordEnc, accountAad(account.id));
+    const loginStartedAt = nowDate(deps);
+    const authOpts: AuthOptions = { now: () => nowDate(deps) };
+    if (account.totpSecretEnc) {
+      authOpts.totpSecret = await decryptSecret(
+        deps.key,
+        account.totpSecretEnc,
+        totpAad(account.id),
+      );
+    }
+    if (existing && (existing.bcookie || existing.bscookie)) {
+      authOpts.device = {
+        ...(existing.bcookie ? { bcookie: existing.bcookie } : {}),
+        ...(existing.bscookie ? { bscookie: existing.bscookie } : {}),
+      };
+    }
+    const loginInput = {
+      username: account.username,
+      password,
+      ...(account.proxy ? { proxy: account.proxy } : {}),
+      ...(account.userAgent ? { userAgent: account.userAgent } : {}),
+    };
+    flow = await deps.authenticator.authenticate(loginInput, authOpts);
+
+    if (
+      flow.status === "challenge" &&
+      (flow.challenge.kind === "email" || flow.challenge.kind === "unknown") &&
+      account.mail
+    ) {
+      let code: string | null = null;
+      try {
+        const rawAuth = await decryptSecret(
+          deps.key,
+          account.mail.authEnc,
+          mailAad(account.id),
+        );
+        const auth = JSON.parse(rawAuth) as MailAuthSecret;
+        const mailCreds: MailCredentials = {
+          provider: account.mail.provider,
+          email: account.mail.email,
+          host: account.mail.host,
+          port: account.mail.port,
+          auth,
+        };
+        code = await pollEmailCode(
+          mailCreds,
+          { to: mailCreds.email, since: loginStartedAt },
+          { attempts: 4, delayMs: 3500, openSocket: deps.openSocket },
+        );
+      } catch {
+        // Mail decryption or fetch failed; fall through to save the pending challenge.
+      }
+      if (code) {
+        flow = await deps.authenticator.authenticate(loginInput, {
+          pending: flow.challenge,
+          code,
+          ...(authOpts.totpSecret !== undefined ? { totpSecret: authOpts.totpSecret } : {}),
+          ...(authOpts.device !== undefined ? { device: authOpts.device } : {}),
+          now: () => nowDate(deps),
+        });
+      }
+    }
+  } catch (error) {
+    const errNow = nowDate(deps);
+    const errIso = errNow.toISOString();
+    const navi = toNaviError(error);
+    const patch: AccountRefreshUpdate = {
+      lastRefreshAt: errIso,
+      lastError: toStoredError(navi),
+      releaseLockUntil: lockUntil,
+    };
+    if (error instanceof AccountRestrictedError) {
+      patch.disabledState = {
+        reason: error.reason,
+        nextEvalAt: computeNextEvalAt(error, errNow),
+      };
+      patch.pendingChallenge = null;
+    }
+    await applyBestEffortRefreshUpdate(deps, account.id, patch, errIso, markLockReleased);
+    throw navi;
+  }
+
+  return await handleFlowOutcome(deps, account, flow, lockUntil, markLockReleased);
 }
 
 /**
@@ -236,136 +470,7 @@ export async function refreshAccount(
   account: AccountRecord,
   options: RefreshOptions = {},
 ): Promise<RefreshOutcome> {
-  const now = nowDate(deps);
-  const nowIso = now.toISOString();
-
-  if (!options.force && isAwaitingReevaluation(account, nowIso)) {
-    const nextEvalAt = effectiveNextEvalAt(account)!;
-    const untilMs = Date.parse(nextEvalAt);
-    const retryAfter = Number.isFinite(untilMs)
-      ? Math.max(1, Math.ceil((untilMs - now.getTime()) / 1000))
-      : undefined;
-    const reasonPrefix = account.disabledReason ? `${account.disabledReason}; ` : "";
-    throw new NaviError(
-      "account_cooldown",
-      `${reasonPrefix}next evaluation scheduled for ${nextEvalAt}`,
-      429,
-      retryAfter,
-    );
-  }
-
-  const lockUntil = new Date(now.getTime() + REFRESH_LOCK_TTL_MS).toISOString();
-  const locked = await deps.accounts.acquireRefreshLock(account.id, lockUntil, nowIso);
-  if (!locked) {
-    throw new NaviError("refresh_in_progress", "account refresh is already in progress", 409);
-  }
-
-  try {
-    const existing = await deps.sessions.getLatest(sessionIdFor(account));
-
-    if (!options.force && existing) {
-      try {
-        const validated = await deps.authenticator.validate(
-          sessionToCredentials(existing),
-          account.proxy ?? existing.proxy,
-        );
-        const published = await deps.sessions.publish([existing]);
-        await deps.accounts.setPendingChallenge(account.id, null, nowIso);
-        await deps.accounts.setDisabledState(account.id, null, nowIso);
-        await deps.accounts.markRefresh(account.id, { ok: true }, nowIso);
-        return {
-          status: "kept",
-          account_id: account.id,
-          session_id: sessionIdFor(account),
-          validation: validationSummary(validated),
-          published,
-        };
-      } catch {
-        // Existing session is no longer accepted by LinkedIn; fall through to login.
-      }
-    }
-
-    let flow: AuthFlowResult;
-    try {
-      const password = await decryptSecret(deps.key, account.passwordEnc, accountAad(account.id));
-      const loginStartedAt = nowDate(deps);
-      const authOpts: AuthOptions = { now: () => loginStartedAt };
-      if (account.totpSecretEnc) {
-        authOpts.totpSecret = await decryptSecret(
-          deps.key,
-          account.totpSecretEnc,
-          totpAad(account.id),
-        );
-      }
-      if (existing && (existing.bcookie || existing.bscookie)) {
-        authOpts.device = {
-          ...(existing.bcookie ? { bcookie: existing.bcookie } : {}),
-          ...(existing.bscookie ? { bscookie: existing.bscookie } : {}),
-        };
-      }
-      const loginInput = {
-        username: account.username,
-        password,
-        ...(account.proxy ? { proxy: account.proxy } : {}),
-        ...(account.userAgent ? { userAgent: account.userAgent } : {}),
-      };
-      flow = await deps.authenticator.authenticate(loginInput, authOpts);
-
-      if (
-        flow.status === "challenge" &&
-        (flow.challenge.kind === "email" || flow.challenge.kind === "unknown") &&
-        account.mail
-      ) {
-        let code: string | null = null;
-        try {
-          const rawAuth = await decryptSecret(
-            deps.key,
-            account.mail.authEnc,
-            mailAad(account.id),
-          );
-          const auth = JSON.parse(rawAuth) as MailAuthSecret;
-          const mailCreds: MailCredentials = {
-            provider: account.mail.provider,
-            email: account.mail.email,
-            host: account.mail.host,
-            port: account.mail.port,
-            auth,
-          };
-          code = await pollEmailCode(
-            mailCreds,
-            { to: mailCreds.email, since: loginStartedAt },
-            { attempts: 4, delayMs: 3500, openSocket: deps.openSocket },
-          );
-        } catch {
-          // Mail decryption or fetch failed; fall through to save the pending challenge.
-        }
-        if (code) {
-          flow = await deps.authenticator.authenticate(loginInput, {
-            pending: flow.challenge,
-            code,
-            now: () => nowDate(deps),
-          });
-        }
-      }
-    } catch (error) {
-      if (error instanceof AccountRestrictedError) {
-        const nextEvalAt = computeNextEvalAt(error, now);
-        await deps.accounts.setDisabledState(
-          account.id,
-          { reason: error.reason, nextEvalAt },
-          nowIso,
-        );
-        await deps.accounts.setPendingChallenge(account.id, null, nowIso);
-      }
-      const navi = toNaviError(error);
-      await deps.accounts.markRefresh(account.id, { ok: false, error: toStoredError(navi) }, nowIso);
-      throw navi;
-    }
-
-    return await handleFlowOutcome(deps, account, flow, nowIso);
-  } finally {
-    await deps.accounts.releaseRefreshLock(account.id);
-  }
+  return refreshAccountById(deps, account.id, options);
 }
 
 export async function refreshAccountById(
@@ -373,10 +478,22 @@ export async function refreshAccountById(
   accountId: number,
   options: RefreshOptions = {},
 ): Promise<RefreshOutcome> {
-  const account = await deps.accounts.get(accountId);
-  if (!account) throw new NaviError("account_not_found", "account not found", 404);
-  if (!account.enabled) throw new NaviError("account_disabled", "account is disabled", 409);
-  return refreshAccount(deps, account, options);
+  const lockUntil = await acquireOwnedRefreshLock(deps, accountId);
+  let lockReleased = false;
+  const markLockReleased = () => {
+    lockReleased = true;
+  };
+
+  try {
+    const account = await deps.accounts.get(accountId);
+    if (!account) throw new NaviError("account_not_found", "account not found", 404);
+    if (!account.enabled) throw new NaviError("account_disabled", "account is disabled", 409);
+    return await refreshLockedAccount(deps, account, lockUntil, options, markLockReleased);
+  } finally {
+    if (!lockReleased) {
+      await deps.accounts.releaseRefreshLock(accountId, lockUntil);
+    }
+  }
 }
 
 export async function resolveAccountChallenge(
@@ -384,43 +501,55 @@ export async function resolveAccountChallenge(
   accountId: number,
   input: ResolveChallengeInput,
 ): Promise<RefreshOutcome> {
-  const account = await deps.accounts.get(accountId);
-  if (!account) throw new NaviError("account_not_found", "account not found", 404);
-  if (!account.enabled) throw new NaviError("account_disabled", "account is disabled", 409);
-  if (!account.pendingChallengeEnc) {
-    throw new NaviError("no_pending_challenge", "account has no pending sign-in challenge", 409);
-  }
-
-  const now = nowDate(deps);
-  const nowIso = now.toISOString();
-
-  if (account.pendingChallengeExpiresAt && account.pendingChallengeExpiresAt <= nowIso) {
-    await deps.accounts.setPendingChallenge(account.id, null, nowIso);
-    throw new NaviError("challenge_expired", "the pending sign-in challenge has expired", 422);
-  }
-
-  let pending: ChallengeState;
-  try {
-    const raw = await decryptSecret(deps.key, account.pendingChallengeEnc, challengeAad(account.id));
-    pending = JSON.parse(raw) as ChallengeState;
-  } catch {
-    await deps.accounts.setPendingChallenge(account.id, null, nowIso);
-    throw new NaviError("challenge_expired", "stored challenge state could not be loaded", 422);
-  }
-
-  const lockUntil = new Date(now.getTime() + REFRESH_LOCK_TTL_MS).toISOString();
-  const locked = await deps.accounts.acquireRefreshLock(account.id, lockUntil, nowIso);
-  if (!locked) {
-    throw new NaviError("refresh_in_progress", "account refresh is already in progress", 409);
-  }
+  const lockUntil = await acquireOwnedRefreshLock(deps, accountId);
+  let lockReleased = false;
+  const markLockReleased = () => {
+    lockReleased = true;
+  };
 
   try {
+    const account = await deps.accounts.get(accountId);
+    if (!account) throw new NaviError("account_not_found", "account not found", 404);
+    if (!account.enabled) throw new NaviError("account_disabled", "account is disabled", 409);
+    if (!account.pendingChallengeEnc) {
+      throw new NaviError("no_pending_challenge", "account has no pending sign-in challenge", 409);
+    }
+
+    const checkNowIso = nowDate(deps).toISOString();
+    if (account.pendingChallengeExpiresAt && account.pendingChallengeExpiresAt <= checkNowIso) {
+      await deps.accounts.updateAfterRefresh(
+        account.id,
+        { pendingChallenge: null, releaseLockUntil: lockUntil },
+        checkNowIso,
+      );
+      markLockReleased();
+      throw new NaviError("challenge_expired", "the pending sign-in challenge has expired", 422);
+    }
+
+    let pending: ChallengeState;
+    try {
+      const raw = await decryptSecret(
+        deps.key,
+        account.pendingChallengeEnc,
+        challengeAad(account.id),
+      );
+      pending = JSON.parse(raw) as ChallengeState;
+    } catch {
+      const errIso = nowDate(deps).toISOString();
+      await deps.accounts.updateAfterRefresh(
+        account.id,
+        { pendingChallenge: null, releaseLockUntil: lockUntil },
+        errIso,
+      );
+      markLockReleased();
+      throw new NaviError("challenge_expired", "stored challenge state could not be loaded", 422);
+    }
+
     let flow: AuthFlowResult;
     try {
-      const password = await decryptSecret(deps.key, account.passwordEnc, accountAad(account.id));
       const authOpts: AuthOptions = {
         pending,
-        now: () => now,
+        now: () => nowDate(deps),
         ...(input.code !== undefined ? { code: input.code } : {}),
         ...(input.poll !== undefined ? { poll: input.poll } : {}),
       };
@@ -434,33 +563,39 @@ export async function resolveAccountChallenge(
       flow = await deps.authenticator.authenticate(
         {
           username: account.username,
-          password,
+          password: "",
           ...(account.proxy ? { proxy: account.proxy } : {}),
           ...(account.userAgent ? { userAgent: account.userAgent } : {}),
         },
         authOpts,
       );
     } catch (error) {
-      if (error instanceof AccountRestrictedError) {
-        const nextEvalAt = computeNextEvalAt(error, now);
-        await deps.accounts.setDisabledState(
-          account.id,
-          { reason: error.reason, nextEvalAt },
-          nowIso,
-        );
-        await deps.accounts.setPendingChallenge(account.id, null, nowIso);
-      }
+      const errNow = nowDate(deps);
+      const errIso = errNow.toISOString();
       const navi = toNaviError(error);
-      if (navi.code === "challenge_expired") {
-        await deps.accounts.setPendingChallenge(account.id, null, nowIso);
+      const patch: AccountRefreshUpdate = {
+        lastRefreshAt: errIso,
+        lastError: toStoredError(navi),
+        releaseLockUntil: lockUntil,
+      };
+      if (error instanceof AccountRestrictedError) {
+        patch.disabledState = {
+          reason: error.reason,
+          nextEvalAt: computeNextEvalAt(error, errNow),
+        };
+        patch.pendingChallenge = null;
+      } else if (navi.code === "challenge_expired") {
+        patch.pendingChallenge = null;
       }
-      await deps.accounts.markRefresh(account.id, { ok: false, error: toStoredError(navi) }, nowIso);
+      await applyBestEffortRefreshUpdate(deps, account.id, patch, errIso, markLockReleased);
       throw navi;
     }
 
-    return await handleFlowOutcome(deps, account, flow, nowIso);
+    return await handleFlowOutcome(deps, account, flow, lockUntil, markLockReleased);
   } finally {
-    await deps.accounts.releaseRefreshLock(account.id);
+    if (!lockReleased) {
+      await deps.accounts.releaseRefreshLock(accountId, lockUntil);
+    }
   }
 }
 
@@ -468,11 +603,27 @@ export async function clearAccountChallenge(
   deps: ProvisionDeps,
   accountId: number,
 ): Promise<void> {
-  const account = await deps.accounts.get(accountId);
-  if (!account) throw new NaviError("account_not_found", "account not found", 404);
-  const nowIso = nowDate(deps).toISOString();
-  await deps.accounts.setPendingChallenge(account.id, null, nowIso);
-  await deps.accounts.setDisabledState(account.id, null, nowIso);
+  const lockUntil = await acquireOwnedRefreshLock(deps, accountId);
+  let lockReleased = false;
+  try {
+    const account = await deps.accounts.get(accountId);
+    if (!account) throw new NaviError("account_not_found", "account not found", 404);
+    const nowIso = nowDate(deps).toISOString();
+    await deps.accounts.updateAfterRefresh(
+      account.id,
+      {
+        pendingChallenge: null,
+        disabledState: null,
+        releaseLockUntil: lockUntil,
+      },
+      nowIso,
+    );
+    lockReleased = true;
+  } finally {
+    if (!lockReleased) {
+      await deps.accounts.releaseRefreshLock(accountId, lockUntil);
+    }
+  }
 }
 
 /** Cron/administrative sweep. One failure or challenge does not stop the others. */
@@ -480,8 +631,7 @@ export async function refreshAllAccounts(
   deps: ProvisionDeps,
   options: RefreshOptions = {},
 ): Promise<RefreshSummary> {
-  const nowIso = nowDate(deps).toISOString();
-  const accounts = (await deps.accounts.list()).filter((account) => account.enabled);
+  const ids = await deps.accounts.listEnabledIds();
   const summary: RefreshSummary = {
     attempted: 0,
     succeeded: 0,
@@ -492,28 +642,14 @@ export async function refreshAllAccounts(
     results: [],
   };
 
-  for (const account of accounts) {
-    if (!options.force && isAwaitingReevaluation(account, nowIso)) {
-      const nextEvalAt = effectiveNextEvalAt(account)!;
-      summary.skipped++;
-      summary.results.push({
-        account_id: account.id,
-        ok: false,
-        status: "skipped",
-        ...(account.disabledReason ? { disabled_reason: account.disabledReason } : {}),
-        next_eval_at: nextEvalAt,
-        error: `${account.disabledReason ?? "account_cooldown"}: next evaluation at ${nextEvalAt}`,
-      });
-      continue;
-    }
-
+  for (const id of ids) {
     summary.attempted++;
     try {
-      const outcome = await refreshAccount(deps, account, options);
+      const outcome = await refreshAccountById(deps, id, options);
       if (outcome.status === "challenge") {
         summary.challenged++;
         summary.results.push({
-          account_id: account.id,
+          account_id: id,
           ok: false,
           status: "challenge",
           challenge: outcome.challenge,
@@ -522,7 +658,7 @@ export async function refreshAllAccounts(
         summary.succeeded++;
         summary.kept++;
         summary.results.push({
-          account_id: account.id,
+          account_id: id,
           ok: true,
           status: "kept",
           published: outcome.published,
@@ -530,18 +666,38 @@ export async function refreshAllAccounts(
       } else {
         summary.succeeded++;
         summary.results.push({
-          account_id: account.id,
+          account_id: id,
           ok: true,
           status: "refreshed",
           published: outcome.published,
         });
       }
     } catch (error) {
-      const navi = toNaviError(error);
-      if (navi.code === "refresh_in_progress") {
+      if (error instanceof AccountCooldownError) {
+        summary.attempted--;
         summary.skipped++;
         summary.results.push({
-          account_id: account.id,
+          account_id: id,
+          ok: false,
+          status: "skipped",
+          ...(error.disabledReason ? { disabled_reason: error.disabledReason } : {}),
+          next_eval_at: error.nextEvalAt,
+          error: `${error.disabledReason ?? "account_cooldown"}: next evaluation at ${error.nextEvalAt}`,
+        });
+        continue;
+      }
+      const navi = toNaviError(error);
+      if (
+        navi.code === "refresh_in_progress" ||
+        navi.code === "account_disabled" ||
+        navi.code === "account_not_found"
+      ) {
+        if (navi.code !== "refresh_in_progress") {
+          summary.attempted--;
+        }
+        summary.skipped++;
+        summary.results.push({
+          account_id: id,
           ok: false,
           status: "skipped",
           error: toStoredError(navi),
@@ -550,7 +706,7 @@ export async function refreshAllAccounts(
       }
       summary.failed++;
       summary.results.push({
-        account_id: account.id,
+        account_id: id,
         ok: false,
         status: "failed",
         error: toStoredError(navi),

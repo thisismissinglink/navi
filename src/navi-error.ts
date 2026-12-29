@@ -1,5 +1,44 @@
 import { LinkError } from "./errors.js";
 
+export type NaviErrorCode =
+  | "account_cooldown"
+  | "account_disabled"
+  | "account_not_found"
+  | "account_restricted"
+  | "account_store_error"
+  | "challenge_expired"
+  | "challenge_not_found"
+  | "challenge_rejected"
+  | "configuration_error"
+  | "decrypt_failed"
+  | "duplicate_account"
+  | "empty_sessions"
+  | "internal_error"
+  | "invalid_ciphertext"
+  | "invalid_credentials"
+  | "invalid_json"
+  | "invalid_key"
+  | "invalid_mail_config"
+  | "invalid_request"
+  | "invalid_session"
+  | "invalid_totp_secret"
+  | "login_challenge"
+  | "mail_not_configured"
+  | "method_not_allowed"
+  | "no_pending_challenge"
+  | "not_found"
+  | "payload_too_large"
+  | "rate_limited"
+  | "refresh_in_progress"
+  | "session_invalid"
+  | "session_no_payload"
+  | "session_not_found"
+  | "session_store_error"
+  | "unauthorized"
+  | "unsupported_media_type"
+  | "upstream_error"
+  | "upstream_timeout";
+
 export interface ProblemDetails {
   type: string;
   title: string;
@@ -26,9 +65,19 @@ const STATUS_TITLES: Record<number, string> = {
   504: "Gateway Timeout",
 };
 
+const MAX_FORWARDED_MESSAGE_LEN = 240;
+
+function sanitizeLinkMessage(message: string, fallback: string): string {
+  const cleaned = message.replace(/[\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (cleaned === "") return fallback;
+  return cleaned.length > MAX_FORWARDED_MESSAGE_LEN
+    ? cleaned.slice(0, MAX_FORWARDED_MESSAGE_LEN)
+    : cleaned;
+}
+
 export class NaviError extends Error {
   constructor(
-    public readonly code: string,
+    public readonly code: NaviErrorCode | (string & {}),
     message: string,
     public readonly status = 400,
     public readonly retryAfter?: number,
@@ -49,11 +98,23 @@ function fromLinkError(error: LinkError): NaviError {
         422,
       );
     case "account_restricted":
-      return new NaviError("account_restricted", error.message, 403);
+      return new NaviError(
+        "account_restricted",
+        sanitizeLinkMessage(error.message, "LinkedIn restricted this account"),
+        403,
+      );
     case "challenge_expired":
-      return new NaviError("challenge_expired", error.message, 422);
+      return new NaviError(
+        "challenge_expired",
+        sanitizeLinkMessage(error.message, "the sign-in challenge expired"),
+        422,
+      );
     case "challenge_rejected":
-      return new NaviError("challenge_rejected", error.message, 422);
+      return new NaviError(
+        "challenge_rejected",
+        sanitizeLinkMessage(error.message, "LinkedIn rejected the verification code"),
+        422,
+      );
     case "rate_limited":
       return new NaviError(
         "rate_limited",
@@ -80,7 +141,7 @@ function fromLinkError(error: LinkError): NaviError {
 export function toNaviError(error: unknown): NaviError {
   if (error instanceof NaviError) return error;
   if (error instanceof LinkError) return fromLinkError(error);
-  if (error instanceof Error && /timeout/i.test(error.message)) {
+  if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
     return new NaviError("upstream_timeout", "upstream request timed out", 504);
   }
   return new NaviError("internal_error", "internal error", 500);

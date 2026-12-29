@@ -2,7 +2,16 @@ import { SqlAccountStore } from "./accounts/sql.js";
 import { createApp } from "./app.js";
 import { importCredentialKey } from "./crypto.js";
 import type { Env, ExecutionContextLike, ScheduledEventLike } from "./env.js";
+import {
+  json,
+  methodNotAllowed,
+  optionsResponse,
+  problemResponse,
+  withoutBody,
+} from "./http/problem.js";
 import type { TlsSocketOpener } from "./mail/contracts.js";
+import { NaviError } from "./navi-error.js";
+import { buildOpenApiSpec } from "./openapi.js";
 import { refreshAllAccounts } from "./provision.js";
 import { SqlSessionStore } from "./sessions/sql.js";
 import { FetchHttpTransport, type ProxyFetchFn } from "./site/fetch-transport.js";
@@ -17,15 +26,37 @@ export interface BuildRuntimeOptions {
   proxyFetch?: ProxyFetchFn;
 }
 
+let cachedCredentialKey: { raw: string; key: Promise<CryptoKey> } | null = null;
+
+function getCredentialKey(rawKey: string): Promise<CryptoKey> {
+  if (cachedCredentialKey && cachedCredentialKey.raw === rawKey) {
+    return cachedCredentialKey.key;
+  }
+  const keyPromise = importCredentialKey(rawKey).catch((error) => {
+    if (cachedCredentialKey?.key === keyPromise) {
+      cachedCredentialKey = null;
+    }
+    throw error;
+  });
+  cachedCredentialKey = { raw: rawKey, key: keyPromise };
+  return keyPromise;
+}
+
 export async function buildRuntime(
   env: Env,
   options: BuildRuntimeOptions = {},
 ): Promise<Runtime> {
-  if (!env.NAVI_ADMIN_TOKEN) throw new Error("NAVI_ADMIN_TOKEN is required");
-  if (!env.NAVI_CREDENTIAL_KEY) throw new Error("NAVI_CREDENTIAL_KEY is required");
-  if (!env.DB) throw new Error("DB binding is required");
+  if (!env.NAVI_ADMIN_TOKEN?.trim()) {
+    throw new Error("NAVI_ADMIN_TOKEN is required");
+  }
+  if (!env.NAVI_CREDENTIAL_KEY?.trim()) {
+    throw new Error("NAVI_CREDENTIAL_KEY is required");
+  }
+  if (!env.DB) {
+    throw new Error("DB binding is required");
+  }
 
-  const key = await importCredentialKey(env.NAVI_CREDENTIAL_KEY);
+  const key = await getCredentialKey(env.NAVI_CREDENTIAL_KEY);
   const proxyFetch = options.proxyFetch ?? env.proxyFetch;
   const relayUrl = env.NAVI_PROXY_RELAY_URL?.trim();
   const relayToken = env.NAVI_PROXY_RELAY_TOKEN?.trim();
@@ -49,26 +80,34 @@ export async function buildRuntime(
   return { app };
 }
 
-function configError(message: string): Response {
-  return new Response(
-    JSON.stringify({
-      type: "urn:navi:error:configuration_error",
-      title: "Internal Server Error",
-      status: 500,
-      code: "configuration_error",
-      detail: message,
-    }),
-    {
-      status: 500,
-      headers: {
-        "content-type": "application/problem+json; charset=utf-8",
-        "cache-control": "no-store",
-        "x-content-type-options": "nosniff",
-        "x-frame-options": "DENY",
-        "referrer-policy": "no-referrer",
-      },
-    },
+function configError(instance?: string): Response {
+  return problemResponse(
+    new NaviError("configuration_error", "worker configuration is invalid", 500),
+    instance,
   );
+}
+
+function handlePublicFastPath(request: Request, url: URL): Response | null {
+  const path = url.pathname;
+  if (path !== "/healthz" && path !== "/openapi.json") {
+    return null;
+  }
+
+  const rawMethod = request.method.toUpperCase();
+  const isHead = rawMethod === "HEAD";
+  const method = isHead ? "GET" : rawMethod;
+  const allowed = ["GET", "HEAD", "OPTIONS"];
+
+  let response: Response;
+  if (method === "OPTIONS") {
+    response = optionsResponse(allowed);
+  } else if (method === "GET") {
+    response = path === "/healthz" ? json(200, { ok: true }) : json(200, buildOpenApiSpec(url.origin));
+  } else {
+    response = methodNotAllowed(allowed, path);
+  }
+
+  return isHead ? withoutBody(response) : response;
 }
 
 export default {
@@ -77,12 +116,29 @@ export default {
     env: Env,
     _ctx?: ExecutionContextLike,
   ): Promise<Response> {
+    const isHead = request.method.toUpperCase() === "HEAD";
+    let url: URL;
+    try {
+      url = new URL(request.url);
+    } catch {
+      const response = problemResponse(
+        new NaviError("invalid_request", "request URL is invalid", 400),
+        "/",
+      );
+      return isHead ? withoutBody(response) : response;
+    }
+
+    const fastResponse = handlePublicFastPath(request, url);
+    if (fastResponse) {
+      return fastResponse;
+    }
+
     let runtime: Runtime;
     try {
       runtime = await buildRuntime(env);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "invalid configuration";
-      return configError(message);
+    } catch {
+      const response = configError(url.pathname);
+      return isHead ? withoutBody(response) : response;
     }
     return runtime.app.handle(request);
   },

@@ -1,12 +1,33 @@
 import type { AccountStore } from "./accounts/store.js";
 import { type AccountRecord, toPublicAccount, type UpdateAccountPatch } from "./accounts/types.js";
 import { accountAad, decryptSecret, encryptSecret, mailAad, totpAad } from "./crypto.js";
+import { createBearerAuthenticator } from "./http/auth.js";
+import {
+  json,
+  methodNotAllowed,
+  noContent,
+  optionsResponse,
+  problemResponse,
+  readJson,
+  withoutBody,
+} from "./http/problem.js";
+import {
+  accountIdFromPath,
+  optionalBoolean,
+  optionalString,
+  parseBooleanQuery,
+  parseProxy,
+  parseSinceDaysQuery,
+  requireString,
+  sessionIdFromPath,
+} from "./http/validation.js";
 import {
   createMailProvider,
   type MailAuthSecret,
+  type MailCredentials,
   parseMailCredentialsInput,
 } from "./mail/index.js";
-import { NaviError, toProblemDetails } from "./navi-error.js";
+import { NaviError } from "./navi-error.js";
 import { buildOpenApiSpec } from "./openapi.js";
 import type { ProvisionDeps } from "./provision.js";
 import {
@@ -15,16 +36,14 @@ import {
   refreshAllAccounts,
   resolveAccountChallenge,
 } from "./provision.js";
-import type { SqlSessionStore } from "./sessions/sql.js";
+import type { SessionStore } from "./sessions/store.js";
+import type { SiteAuthenticator } from "./site/contracts.js";
 import { normalizeTotpSecret } from "./totp.js";
-
-const MAX_BODY_BYTES = 64 * 1024;
-const INTEGER_ID_PATTERN = /^[1-9]\d{0,15}$/;
-const PROXY_SCHEMES = new Set(["http:", "https:", "socks5:", "socks5h:"]);
 
 export interface AppDeps extends ProvisionDeps {
   accounts: AccountStore;
-  sessions: SqlSessionStore;
+  sessions: SessionStore;
+  authenticator: SiteAuthenticator;
   adminToken: string;
 }
 
@@ -33,213 +52,15 @@ export interface NaviApp {
   handle(request: Request): Promise<Response>;
 }
 
-function baseHeaders(extra?: Record<string, string>): Headers {
-  const headers = new Headers({
-    "cache-control": "no-store",
-    "x-content-type-options": "nosniff",
-    "x-frame-options": "DENY",
-    "referrer-policy": "no-referrer",
-  });
-  if (extra) {
-    for (const [k, v] of Object.entries(extra)) {
-      headers.set(k, v);
-    }
-  }
-  return headers;
+function nowIsoString(deps: AppDeps): string {
+  return (deps.now?.() ?? new Date()).toISOString();
 }
 
-function json(status: number, body: unknown, extraHeaders?: Record<string, string>): Response {
-  const headers = baseHeaders(extraHeaders);
-  headers.set("content-type", "application/json; charset=utf-8");
-  return new Response(JSON.stringify(body), { status, headers });
+function isForeignKeyConstraintError(error: unknown): boolean {
+  return /foreign key|constraint/i.test(String(error));
 }
 
-function noContent(extraHeaders?: Record<string, string>): Response {
-  return new Response(null, { status: 204, headers: baseHeaders(extraHeaders) });
-}
-
-function problemResponse(
-  error: unknown,
-  instance?: string,
-  extraHeaders?: Record<string, string>,
-): Response {
-  const problem = toProblemDetails(error, instance);
-  const headers = baseHeaders(extraHeaders);
-  headers.set("content-type", "application/problem+json; charset=utf-8");
-  if (problem.retry_after !== undefined) {
-    headers.set("retry-after", String(problem.retry_after));
-  }
-  if (problem.status === 401 && !headers.has("www-authenticate")) {
-    headers.set("www-authenticate", 'Bearer realm="navi"');
-  }
-  return new Response(JSON.stringify(problem), { status: problem.status, headers });
-}
-
-function allowHeader(methods: readonly string[]): string {
-  return methods.join(", ");
-}
-
-function optionsResponse(methods: readonly string[]): Response {
-  return noContent({ allow: allowHeader(methods) });
-}
-
-function methodNotAllowed(methods: readonly string[], instance: string): Response {
-  return problemResponse(
-    new NaviError(
-      "method_not_allowed",
-      `method not allowed; supported methods: ${allowHeader(methods)}`,
-      405,
-    ),
-    instance,
-    { allow: allowHeader(methods) },
-  );
-}
-
-async function digest(value: string): Promise<Uint8Array> {
-  return new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)));
-}
-
-async function constantTimeEqual(left: string, right: string): Promise<boolean> {
-  const [a, b] = await Promise.all([digest(left), digest(right)]);
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
-  return diff === 0;
-}
-
-async function authorized(request: Request, token: string): Promise<boolean> {
-  if (token === "") return false;
-  const header = request.headers.get("authorization") ?? "";
-  if (!header.startsWith("Bearer ")) return false;
-  return constantTimeEqual(header.slice("Bearer ".length), token);
-}
-
-function isJsonMediaType(headerValue: string): boolean {
-  const mime = (headerValue.split(";")[0] ?? "").trim().toLowerCase();
-  return mime === "application/json" || (mime.startsWith("application/") && mime.endsWith("+json"));
-}
-
-async function readJson(request: Request): Promise<Record<string, unknown>> {
-  const declared = Number(request.headers.get("content-length") ?? "0");
-  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
-    throw new NaviError("payload_too_large", "request body is too large", 413);
-  }
-  const text = await request.text();
-  if (text.length > MAX_BODY_BYTES) {
-    throw new NaviError("payload_too_large", "request body is too large", 413);
-  }
-  if (text.trim() === "") return {};
-
-  const contentType = request.headers.get("content-type");
-  if (contentType && !isJsonMediaType(contentType)) {
-    throw new NaviError(
-      "unsupported_media_type",
-      "Content-Type must be application/json",
-      415,
-    );
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    throw new NaviError("invalid_json", "request body must be valid JSON", 400);
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new NaviError("invalid_json", "request body must be a JSON object", 400);
-  }
-  return parsed as Record<string, unknown>;
-}
-
-function requireString(body: Record<string, unknown>, key: string, max = 512): string {
-  const value = body[key];
-  if (typeof value !== "string" || value.trim() === "") {
-    throw new NaviError("invalid_request", `${key} is required`, 400);
-  }
-  if (value.length > max) {
-    throw new NaviError("invalid_request", `${key} is too long`, 400);
-  }
-  return value;
-}
-
-function optionalString(
-  body: Record<string, unknown>,
-  key: string,
-  max = 512,
-): string | null | undefined {
-  const value = body[key];
-  if (value === undefined) return undefined;
-  if (value === null || value === "") return null;
-  if (typeof value !== "string" || value.length > max) {
-    throw new NaviError("invalid_request", `${key} must be a string`, 400);
-  }
-  return value;
-}
-
-function optionalBoolean(body: Record<string, unknown>, key: string): boolean | undefined {
-  const value = body[key];
-  if (value === undefined) return undefined;
-  if (typeof value !== "boolean") {
-    throw new NaviError("invalid_request", `${key} must be a boolean`, 400);
-  }
-  return value;
-}
-
-function validProxy(value: string): boolean {
-  try {
-    const url = new URL(value);
-    return PROXY_SCHEMES.has(url.protocol) && url.hostname !== "";
-  } catch {
-    return false;
-  }
-}
-
-function parseProxy(body: Record<string, unknown>): string | null | undefined {
-  const value = optionalString(body, "proxy", 1024);
-  if (value === undefined || value === null) return value;
-  if (!validProxy(value)) throw new NaviError("invalid_request", "proxy url is invalid", 400);
-  return value;
-}
-
-function parseBooleanQuery(url: URL, name: string, fallback: boolean): boolean {
-  const raw = url.searchParams.get(name);
-  if (raw === null || raw.trim() === "") return fallback;
-  const value = raw.trim().toLowerCase();
-  if (value === "true" || value === "1") return true;
-  if (value === "false" || value === "0") return false;
-  throw new NaviError("invalid_request", `${name} must be true or false`, 400);
-}
-
-function parseSinceDaysQuery(url: URL): number {
-  const raw = url.searchParams.get("since_days");
-  if (raw === null || raw.trim() === "") return 1;
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 365) {
-    throw new NaviError("invalid_request", "since_days must be a number between 1 and 365", 400);
-  }
-  return parsed;
-}
-
-function accountIdFromPath(path: string, pattern: RegExp): number | null {
-  const match = pattern.exec(path);
-  if (!match) return null;
-  let raw: string;
-  try {
-    raw = decodeURIComponent(match[1] ?? "");
-  } catch {
-    throw new NaviError("invalid_request", "invalid id", 400);
-  }
-  if (!INTEGER_ID_PATTERN.test(raw)) {
-    throw new NaviError("invalid_request", "id must be a positive integer", 400);
-  }
-  const id = Number(raw);
-  if (!Number.isSafeInteger(id) || id <= 0) {
-    throw new NaviError("invalid_request", "id must be a positive integer", 400);
-  }
-  return id;
-}
-
-async function encryptMailInput(key: CryptoKey, accountId: number, raw: unknown) {
-  const creds = parseMailCredentialsInput(raw);
+async function encryptParsedMail(key: CryptoKey, accountId: number, creds: MailCredentials) {
   const authEnc = await encryptSecret(key, JSON.stringify(creds.auth), mailAad(accountId));
   return {
     provider: creds.provider,
@@ -250,8 +71,20 @@ async function encryptMailInput(key: CryptoKey, accountId: number, raw: unknown)
   };
 }
 
+async function encryptMailInput(key: CryptoKey, accountId: number, raw: unknown) {
+  return encryptParsedMail(key, accountId, parseMailCredentialsInput(raw));
+}
+
 export function createApp(deps: AppDeps): NaviApp {
-  async function dispatch(request: Request, url: URL, path: string, method: string): Promise<Response> {
+  const authenticateBearer = createBearerAuthenticator(deps.adminToken);
+
+  async function dispatch(
+    request: Request,
+    url: URL,
+    path: string,
+    method: string,
+    isHead: boolean,
+  ): Promise<Response> {
     if (path === "/healthz") {
       const allowed = ["GET", "HEAD", "OPTIONS"];
       if (method === "OPTIONS") return optionsResponse(allowed);
@@ -266,7 +99,7 @@ export function createApp(deps: AppDeps): NaviApp {
       return methodNotAllowed(allowed, path);
     }
 
-    if (!(await authorized(request, deps.adminToken))) {
+    if (!(await authenticateBearer(request))) {
       return problemResponse(
         new NaviError("unauthorized", "missing or invalid bearer token", 401),
         path,
@@ -277,29 +110,14 @@ export function createApp(deps: AppDeps): NaviApp {
       const allowed = ["GET", "HEAD", "OPTIONS"];
       if (method === "OPTIONS") return optionsResponse(allowed);
       if (method !== "GET") return methodNotAllowed(allowed, path);
-      const nowIso = (deps.now?.() ?? new Date()).toISOString();
-      const [accounts, sessions] = await Promise.all([
-        deps.accounts.list(),
-        deps.sessions.list(true),
+      const nowIso = nowIsoString(deps);
+      const [accounts, validSessions] = await Promise.all([
+        deps.accounts.getStatusCounts(nowIso),
+        deps.sessions.countValid(),
       ]);
       return json(200, {
-        accounts: {
-          total: accounts.length,
-          enabled: accounts.filter((account) => account.enabled).length,
-          with_totp: accounts.filter((account) => Boolean(account.totpSecretEnc)).length,
-          with_mail: accounts.filter((account) => Boolean(account.mail)).length,
-          pending_challenges: accounts.filter(
-            (account) =>
-              Boolean(account.pendingChallengeEnc) &&
-              (!account.pendingChallengeExpiresAt || account.pendingChallengeExpiresAt > nowIso),
-          ).length,
-          disabled: accounts.filter((account) => Boolean(account.disabledReason)).length,
-          in_cooldown: accounts.filter((account) => {
-            const until = account.nextEvalAt ?? account.cooldownUntil;
-            return Boolean(until && until > nowIso);
-          }).length,
-        },
-        sessions: { valid: sessions.length },
+        accounts,
+        sessions: { valid: validSessions },
       });
     }
 
@@ -307,25 +125,30 @@ export function createApp(deps: AppDeps): NaviApp {
       const allowed = ["GET", "HEAD", "POST", "OPTIONS"];
       if (method === "OPTIONS") return optionsResponse(allowed);
       if (method === "GET") {
+        const nowIso = nowIsoString(deps);
         const accounts = await deps.accounts.list();
-        return json(200, { accounts: accounts.map(toPublicAccount) });
+        return json(200, {
+          accounts: accounts.map((account) => toPublicAccount(account, nowIso)),
+        });
       }
       if (method === "POST") {
         const body = await readJson(request);
         if (body.id !== undefined) {
           throw new NaviError("invalid_request", "id is assigned automatically by the database", 400);
         }
-        const username = requireString(body, "username", 320).trim();
-        const password = requireString(body, "password", 512);
+        const username = requireString(body, "username", 320, { trim: true });
+        const password = requireString(body, "password", 512, { allowControlChars: true });
         const proxy = parseProxy(body);
-        const userAgent = optionalString(body, "user_agent", 1024);
+        const userAgent = optionalString(body, "user_agent", 1024, { headerSafe: true });
         const enabled = optionalBoolean(body, "enabled") ?? true;
         const rawTotp = optionalString(body, "totp_secret", 512);
-        const normalizedTotp = rawTotp ? normalizeTotpSecret(rawTotp) : undefined;
-        const rawMail = body.mail !== undefined && body.mail !== null ? body.mail : undefined;
-        if (rawMail !== undefined) {
-          parseMailCredentialsInput(rawMail);
-        }
+        const normalizedTotp =
+          rawTotp !== undefined && rawTotp !== null ? normalizeTotpSecret(rawTotp) : undefined;
+        const parsedMail =
+          body.mail !== undefined && body.mail !== null
+            ? parseMailCredentialsInput(body.mail)
+            : undefined;
+        const nowIso = nowIsoString(deps);
         const account = await deps.accounts.create(
           {
             username,
@@ -339,8 +162,8 @@ export function createApp(deps: AppDeps): NaviApp {
               ? await encryptSecret(deps.key, normalizedTotp, totpAad(accountId))
               : undefined;
             const mail =
-              rawMail !== undefined
-                ? await encryptMailInput(deps.key, accountId, rawMail)
+              parsedMail !== undefined
+                ? await encryptParsedMail(deps.key, accountId, parsedMail)
                 : undefined;
             return {
               passwordEnc,
@@ -348,11 +171,11 @@ export function createApp(deps: AppDeps): NaviApp {
               ...(mail ? { mail } : {}),
             };
           },
-          (deps.now?.() ?? new Date()).toISOString(),
+          nowIso,
         );
         return json(
           201,
-          { account: toPublicAccount(account) },
+          { account: toPublicAccount(account, nowIso) },
           { location: `/accounts/${account.id}` },
         );
       }
@@ -366,7 +189,7 @@ export function createApp(deps: AppDeps): NaviApp {
       if (method === "GET") {
         const account = await deps.accounts.get(challengePath);
         if (!account) throw new NaviError("account_not_found", "account not found", 404);
-        const nowIso = (deps.now?.() ?? new Date()).toISOString();
+        const nowIso = nowIsoString(deps);
         if (
           !account.pendingChallengeEnc ||
           !account.pendingChallengeType ||
@@ -417,7 +240,7 @@ export function createApp(deps: AppDeps): NaviApp {
           port: existing.mail.port,
         };
         const shouldVerify = parseBooleanQuery(url, "verify", false);
-        if (!shouldVerify) {
+        if (!shouldVerify || isHead) {
           return json(200, { mail: mailMeta });
         }
         const sinceDays = parseSinceDaysQuery(url);
@@ -442,8 +265,24 @@ export function createApp(deps: AppDeps): NaviApp {
         if (!existing) throw new NaviError("account_not_found", "account not found", 404);
         const body = await readJson(request);
         const mail = await encryptMailInput(deps.key, mailPath, body);
-        const nowIso = (deps.now?.() ?? new Date()).toISOString();
-        await deps.accounts.setMailCredentials(mailPath, mail, nowIso);
+        const nowIso = nowIsoString(deps);
+        try {
+          await deps.accounts.setMailCredentials(mailPath, mail, nowIso);
+        } catch (error) {
+          if (error instanceof NaviError && error.code === "account_not_found") {
+            throw error;
+          }
+          if (isForeignKeyConstraintError(error)) {
+            throw new NaviError("account_not_found", "account not found", 404);
+          }
+          if (error instanceof NaviError && error.code === "account_store_error") {
+            const stillExists = await deps.accounts.get(mailPath);
+            if (!stillExists) {
+              throw new NaviError("account_not_found", "account not found", 404);
+            }
+          }
+          throw error;
+        }
         return json(200, {
           mail: {
             provider: mail.provider,
@@ -456,8 +295,7 @@ export function createApp(deps: AppDeps): NaviApp {
       if (method === "DELETE") {
         const existing = await deps.accounts.get(mailPath);
         if (!existing) throw new NaviError("account_not_found", "account not found", 404);
-        const nowIso = (deps.now?.() ?? new Date()).toISOString();
-        await deps.accounts.setMailCredentials(mailPath, null, nowIso);
+        await deps.accounts.setMailCredentials(mailPath, null, nowIsoString(deps));
         return noContent();
       }
       return methodNotAllowed(allowed, path);
@@ -470,16 +308,16 @@ export function createApp(deps: AppDeps): NaviApp {
       if (method === "GET") {
         const account = await deps.accounts.get(accountPath);
         if (!account) throw new NaviError("account_not_found", "account not found", 404);
-        return json(200, { account: toPublicAccount(account) });
+        return json(200, { account: toPublicAccount(account, nowIsoString(deps)) });
       }
       if (method === "PATCH") {
         const body = await readJson(request);
         const patch: UpdateAccountPatch = {};
         if (body.username !== undefined) {
-          patch.username = requireString(body, "username", 320).trim();
+          patch.username = requireString(body, "username", 320, { trim: true });
         }
         if (body.password !== undefined) {
-          const password = requireString(body, "password", 512);
+          const password = requireString(body, "password", 512, { allowControlChars: true });
           patch.passwordEnc = await encryptSecret(
             deps.key,
             password,
@@ -498,7 +336,7 @@ export function createApp(deps: AppDeps): NaviApp {
         }
         const proxy = parseProxy(body);
         if (proxy !== undefined) patch.proxy = proxy;
-        const userAgent = optionalString(body, "user_agent", 1024);
+        const userAgent = optionalString(body, "user_agent", 1024, { headerSafe: true });
         if (userAgent !== undefined) patch.userAgent = userAgent;
         const enabled = optionalBoolean(body, "enabled");
         if (enabled !== undefined) patch.enabled = enabled;
@@ -507,13 +345,10 @@ export function createApp(deps: AppDeps): NaviApp {
         } else if (body.mail !== undefined) {
           patch.mail = await encryptMailInput(deps.key, accountPath, body.mail);
         }
-        const updated = await deps.accounts.update(
-          accountPath,
-          patch,
-          (deps.now?.() ?? new Date()).toISOString(),
-        );
+        const nowIso = nowIsoString(deps);
+        const updated = await deps.accounts.update(accountPath, patch, nowIso);
         if (!updated) throw new NaviError("account_not_found", "account not found", 404);
-        return json(200, { account: toPublicAccount(updated) });
+        return json(200, { account: toPublicAccount(updated, nowIso) });
       }
       if (method === "DELETE") {
         const removed = await deps.accounts.remove(accountPath);
@@ -552,9 +387,8 @@ export function createApp(deps: AppDeps): NaviApp {
       return json(200, { sessions });
     }
 
-    const sessionPath = accountIdFromPath(path, /^\/sessions\/([^/]+)$/);
-    if (sessionPath) {
-      const sessionId = String(sessionPath);
+    const sessionId = sessionIdFromPath(path, /^\/sessions\/([^/]+)$/);
+    if (sessionId) {
       const allowed = ["GET", "HEAD", "PATCH", "OPTIONS"];
       if (method === "OPTIONS") return optionsResponse(allowed);
       if (method === "GET") {
@@ -567,8 +401,7 @@ export function createApp(deps: AppDeps): NaviApp {
         if (typeof body.valid !== "boolean") {
           throw new NaviError("invalid_request", "valid must be a boolean", 400);
         }
-        await deps.sessions.setValid(sessionId, body.valid);
-        const session = await deps.sessions.getLatestMeta(sessionId);
+        const session = await deps.sessions.setValid(sessionId, body.valid);
         return json(200, { session });
       }
       return methodNotAllowed(allowed, path);
@@ -578,24 +411,24 @@ export function createApp(deps: AppDeps): NaviApp {
   }
 
   async function handle(request: Request): Promise<Response> {
-    const url = new URL(request.url);
-    const path = url.pathname;
     const rawMethod = request.method.toUpperCase();
     const isHead = rawMethod === "HEAD";
     const effectiveMethod = isHead ? "GET" : rawMethod;
+    let path = "/";
 
     try {
-      const response = await dispatch(request, url, path, effectiveMethod);
-      if (isHead) {
-        return new Response(null, { status: response.status, headers: response.headers });
+      let url: URL;
+      try {
+        url = new URL(request.url);
+      } catch {
+        throw new NaviError("invalid_request", "request URL is invalid", 400);
       }
-      return response;
+      path = url.pathname;
+      const response = await dispatch(request, url, path, effectiveMethod, isHead);
+      return isHead ? withoutBody(response) : response;
     } catch (error) {
       const response = problemResponse(error, path);
-      if (isHead) {
-        return new Response(null, { status: response.status, headers: response.headers });
-      }
-      return response;
+      return isHead ? withoutBody(response) : response;
     }
   }
 

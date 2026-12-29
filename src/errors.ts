@@ -1,38 +1,43 @@
 /**
- * Canonical error codes shared across LinkedIn operations, storage providers,
- * session pooling, provisioning, and the RESTful v1 API (RFC 9457 Problem Details).
+ * Canonical error codes shared across site transport, authentication,
+ * and upstream normalization.
  */
 export type LinkErrorCode =
   | "invalid_request"
-  | "invalid_json"
   | "invalid_params"
-  | "invalid_parameter"
-  | "invalid_vertical"
   | "invalid_session"
-  | "invalid_signature"
-  | "invalid_media_url"
-  | "invalid_key"
-  | "invalid_ciphertext"
-  | "payload_too_large"
-  | "media_too_large"
-  | "media_fetch_failed"
   | "auth_required"
-  | "unauthorized"
   | "login_failed"
   | "login_challenge"
+  | "account_restricted"
+  | "challenge_expired"
+  | "challenge_rejected"
   | "not_found"
-  | "session_not_found"
-  | "empty_sessions"
-  | "unknown_operation"
   | "rate_limited"
-  | "no_available_session"
   | "contract_violation"
   | "upstream_error"
   | "upstream_timeout"
   | "timeout"
-  | "session_store_error"
-  | "decrypt_failed"
   | "internal_error";
+
+const KNOWN_LINK_ERROR_CODES: ReadonlySet<string> = new Set<LinkErrorCode>([
+  "invalid_request",
+  "invalid_params",
+  "invalid_session",
+  "auth_required",
+  "login_failed",
+  "login_challenge",
+  "account_restricted",
+  "challenge_expired",
+  "challenge_rejected",
+  "not_found",
+  "rate_limited",
+  "contract_violation",
+  "upstream_error",
+  "upstream_timeout",
+  "timeout",
+  "internal_error",
+]);
 
 export interface ProblemDetails {
   type: string;
@@ -52,8 +57,9 @@ const STATUS_TITLES: Record<number, string> = {
   404: "Not Found",
   405: "Method Not Allowed",
   409: "Conflict",
-  413: "Payload Too Large",
-  422: "Unprocessable Entity",
+  413: "Content Too Large",
+  415: "Unsupported Media Type",
+  422: "Unprocessable Content",
   429: "Too Many Requests",
   500: "Internal Server Error",
   502: "Bad Gateway",
@@ -68,41 +74,27 @@ export function statusTitle(status: number): string {
 export function defaultStatusForCode(code: string): number {
   switch (code) {
     case "invalid_request":
-    case "invalid_json":
     case "invalid_params":
-    case "invalid_parameter":
-    case "invalid_vertical":
     case "invalid_session":
-    case "invalid_media_url":
-    case "empty_sessions":
       return 400;
     case "auth_required":
-    case "unauthorized":
     case "login_failed":
       return 401;
-    case "invalid_signature":
     case "login_challenge":
+    case "account_restricted":
       return 403;
     case "not_found":
-    case "account_not_found":
-    case "session_not_found":
-    case "unknown_operation":
       return 404;
-    case "duplicate_account":
-      return 409;
-    case "payload_too_large":
-    case "media_too_large":
-      return 413;
+    case "challenge_expired":
+    case "challenge_rejected":
+      return 422;
     case "rate_limited":
       return 429;
-    case "no_available_session":
-      return 503;
     case "timeout":
     case "upstream_timeout":
       return 504;
     case "contract_violation":
     case "upstream_error":
-    case "media_fetch_failed":
       return 502;
     default:
       return 500;
@@ -112,11 +104,9 @@ export function defaultStatusForCode(code: string): number {
 export function isRetryableCode(code: string): boolean {
   return (
     code === "rate_limited" ||
-    code === "no_available_session" ||
     code === "timeout" ||
     code === "upstream_timeout" ||
-    code === "upstream_error" ||
-    code === "media_fetch_failed"
+    code === "upstream_error"
   );
 }
 
@@ -162,23 +152,27 @@ export class LinkError extends Error {
 
 /**
  * Normalizes any thrown error into a safe public LinkError.
- * Never leaks raw internal errors or secrets.
+ * Never matches arbitrary internal prefixes (e.g. D1_ERROR, SQLITE_CONSTRAINT).
  */
 export function toLinkError(error: unknown): LinkError {
   if (error instanceof LinkError) {
     return error;
   }
   if (error instanceof Error) {
-    // Support prefixed messages like "invalid_params: slug is required"
+    if (error.name === "AbortError" || error.name === "TimeoutError") {
+      return new LinkError("upstream_timeout", "upstream request timed out", { cause: error });
+    }
     const match = /^([a-z][a-z0-9_]*):\s*(.+)$/i.exec(error.message);
     if (match) {
       const code = (match[1] ?? "").toLowerCase();
       const detail = (match[2] ?? "").trim();
-      return new LinkError(code, detail, { cause: error });
-    }
-    if (error.name === "AbortError" || error.name === "TimeoutError") {
-      return new LinkError("upstream_timeout", "upstream request timed out", { cause: error });
+      if (KNOWN_LINK_ERROR_CODES.has(code) && detail !== "") {
+        return new LinkError(code, detail, { cause: error });
+      }
     }
   }
-  return new LinkError("internal_error", "internal server error", { status: 500, retryable: false });
+  return new LinkError("upstream_error", "internal error", {
+    status: 502,
+    retryable: false,
+  });
 }

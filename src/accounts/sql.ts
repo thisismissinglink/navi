@@ -590,11 +590,15 @@ export class SqlAccountStore implements AccountStore {
     now: string,
   ): Promise<void> {
     try {
-      await this.db.batch([
+      const results = await this.db.batch<{ meta?: { changes?: number } }>([
         mailWriteStatement(this.db, id, mail, now),
         this.db.prepare("UPDATE accounts SET updated_at = ? WHERE id = ?").bind(now, id),
       ]);
-    } catch {
+      if ((results[1]?.meta?.changes ?? 0) === 0) {
+        throw new NaviError("account_not_found", "account not found", 404);
+      }
+    } catch (error) {
+      if (error instanceof NaviError) throw error;
       throw new NaviError("account_store_error", "could not store mail credentials", 500);
     }
   }

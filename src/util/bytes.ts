@@ -59,6 +59,11 @@ export function base64OrUrlToBytes(value: string): Uint8Array {
   if (!STRICT_BASE64URL_RE.test(trimmed)) {
     throw new Error("invalid base64/base64url encoding");
   }
+  if (trimmed.includes("=")) {
+    if (trimmed.length % 4 !== 0 || !/^[A-Za-z0-9_-]+={1,2}$/.test(trimmed)) {
+      throw new Error("invalid base64url padding");
+    }
+  }
   const normalized = trimmed.replace(/-/g, "+").replace(/_/g, "/");
   const pad = normalized.length % 4;
   if (pad === 1) throw new Error("invalid base64url length");

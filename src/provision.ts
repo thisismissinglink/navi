@@ -329,9 +329,23 @@ async function refreshLockedAccount(
     }
 
     if (validated !== null) {
+      let sessionToPublish: StoredSession = existing;
+      if (account.proxy !== existing.proxy || account.userAgent !== existing.user_agent) {
+        const updatedSession: StoredSession = {
+          id: existing.id,
+          li_at: existing.li_at,
+          jsessionid: existing.jsessionid,
+          ...(existing.bcookie ? { bcookie: existing.bcookie } : {}),
+          ...(existing.bscookie ? { bscookie: existing.bscookie } : {}),
+          ...(account.proxy !== undefined ? { proxy: account.proxy } : {}),
+          ...(account.userAgent !== undefined ? { user_agent: account.userAgent } : {}),
+        };
+        sessionToPublish = updatedSession;
+      }
+
       let published: PublishResult;
       try {
-        published = await deps.sessions.publish([existing]);
+        published = await deps.sessions.publish([sessionToPublish]);
       } catch (error) {
         const navi = toNaviError(error);
         const errIso = nowDate(deps).toISOString();

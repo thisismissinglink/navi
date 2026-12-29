@@ -74,7 +74,7 @@ export async function buildRuntime(
     sessions,
     authenticator,
     key,
-    adminToken: env.NAVI_ADMIN_TOKEN,
+    adminToken: env.NAVI_ADMIN_TOKEN.trim(),
     ...(openSocket ? { openSocket } : {}),
   });
   return { app };

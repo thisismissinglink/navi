@@ -188,9 +188,13 @@ export class SqlSessionStore implements SessionStore {
       statements.push(
         this.db
           .prepare(
-            "UPDATE session_versions SET valid = 1, invalidated_at = NULL WHERE version_id = ?",
+            `UPDATE session_versions
+                SET valid = 1,
+                    invalidated_at = NULL
+              WHERE session_id = ?
+                AND version_id = (SELECT MAX(version_id) FROM session_versions WHERE session_id = ?)`,
           )
-          .bind(latest.version_id),
+          .bind(id, id),
       );
     }
     try {
@@ -199,14 +203,9 @@ export class SqlSessionStore implements SessionStore {
       throw new NaviError("session_store_error", "could not update the session store", 500);
     }
 
-    return {
-      version_id: Number(latest.version_id),
-      session_id: latest.session_id,
-      valid,
-      imported_at: latest.imported_at,
-      last_seen_at: latest.last_seen_at,
-      invalidated_at: valid ? null : latest.valid === 1 ? now : latest.invalidated_at,
-    };
+    const updated = await this.latestMeta(id);
+    if (!updated) throw new NaviError("session_not_found", "session not found", 404);
+    return toVersionMeta(updated);
   }
 
   private async latestMeta(sessionId: string): Promise<LatestMetaRow | null> {

@@ -45,33 +45,142 @@ function isPrivateIpv4(octets: [number, number, number, number]): boolean {
   return false;
 }
 
-function isPrivateIpv6(rawHost: string): boolean {
-  const host = rawHost.replace(/^\[|\]$/g, "").toLowerCase();
-  if (host === "::" || host === "::1") return true;
-  // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1)
-  if (host.startsWith("::ffff:")) {
-    const rest = host.slice(7);
-    const v4 = parseIpv4(rest);
-    if (v4) return isPrivateIpv4(v4);
-    const hexParts = rest.split(":");
-    if (hexParts.length === 2) {
-      const hi = Number.parseInt(hexParts[0]!, 16);
-      const lo = Number.parseInt(hexParts[1]!, 16);
-      if (Number.isFinite(hi) && Number.isFinite(lo)) {
-        return isPrivateIpv4([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff]);
-      }
+function parseIpv6(rawHost: string): number[] | null {
+  let host = rawHost.trim().toLowerCase();
+  if (host.startsWith("[")) {
+    if (!host.endsWith("]")) return null;
+    host = host.slice(1, -1);
+  } else if (host.includes("]")) {
+    return null;
+  }
+  if (!host || host.includes("%")) return null;
+
+  const parts = host.split("::");
+  if (parts.length > 2) return null;
+
+  const hasCompression = parts.length === 2;
+  const leftStr = parts[0] ?? "";
+  const rightStr = parts[1] ?? "";
+  const leftGroups = leftStr === "" ? [] : leftStr.split(":");
+  const rightGroups = !hasCompression || rightStr === "" ? [] : rightStr.split(":");
+
+  if (leftGroups.some((group) => group === "") || rightGroups.some((group) => group === "")) {
+    return null;
+  }
+  if (!hasCompression && leftGroups.length === 0) return null;
+
+  let ipv4Tail: [number, number] | null = null;
+  const tailGroup = hasCompression
+    ? rightGroups[rightGroups.length - 1]
+    : leftGroups[leftGroups.length - 1];
+  if (tailGroup !== undefined && tailGroup.includes(".")) {
+    const v4 = parseIpv4(tailGroup);
+    if (!v4) return null;
+    ipv4Tail = [((v4[0] << 8) | v4[1]) >>> 0, ((v4[2] << 8) | v4[3]) >>> 0];
+    if (hasCompression) {
+      rightGroups.pop();
+    } else {
+      leftGroups.pop();
     }
+  }
+
+  const parseHexGroup = (group: string): number | null => {
+    if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
+    return Number.parseInt(group, 16);
+  };
+
+  const leftNums: number[] = [];
+  for (const group of leftGroups) {
+    const parsed = parseHexGroup(group);
+    if (parsed === null) return null;
+    leftNums.push(parsed);
+  }
+
+  const rightNums: number[] = [];
+  for (const group of rightGroups) {
+    const parsed = parseHexGroup(group);
+    if (parsed === null) return null;
+    rightNums.push(parsed);
+  }
+
+  const explicitCount = leftNums.length + rightNums.length + (ipv4Tail ? 2 : 0);
+  if (hasCompression) {
+    if (explicitCount >= 8) return null;
+    const zeros = new Array<number>(8 - explicitCount).fill(0);
+    return [...leftNums, ...zeros, ...rightNums, ...(ipv4Tail ?? [])];
+  }
+
+  if (explicitCount !== 8) return null;
+  return [...leftNums, ...(ipv4Tail ?? [])];
+}
+
+function isPrivateIpv6(rawHost: string): boolean {
+  const groups = parseIpv6(rawHost);
+  if (!groups) return true;
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+
+  // ::/128 (unspecified), ::1/128 (loopback), and ::/96 (IPv4-compatible)
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
     return true;
   }
-  const firstGroup = host.split(":")[0] ?? "";
-  if (firstGroup === "") return false;
-  const first = Number.parseInt(firstGroup, 16);
-  if (!Number.isFinite(first)) return true;
-  // fc00::/7 (ULA), fe80::/10 (link-local), ff00::/8 (multicast)
-  if ((first & 0xfe00) === 0xfc00) return true;
-  if ((first & 0xffc0) === 0xfe80) return true;
-  if ((first & 0xff00) === 0xff00) return true;
+
+  const tailV4: [number, number, number, number] = [
+    (g6 >> 8) & 0xff,
+    g6 & 0xff,
+    (g7 >> 8) & 0xff,
+    g7 & 0xff,
+  ];
+
+  // ::ffff:0:0/96 (IPv4-mapped)
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+    return isPrivateIpv4(tailV4);
+  }
+  // 64:ff9b::/96 (NAT64)
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+    return isPrivateIpv4(tailV4);
+  }
+  // 100::/64 (discard)
+  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true;
+  // 2001:db8::/32 (documentation)
+  if (g0 === 0x2001 && g1 === 0x0db8) return true;
+  // fc00::/7 (ULA)
+  if ((g0 & 0xfe00) === 0xfc00) return true;
+  // fe80::/10 (link-local)
+  if ((g0 & 0xffc0) === 0xfe80) return true;
+  // ff00::/8 (multicast)
+  if ((g0 & 0xff00) === 0xff00) return true;
+
   return false;
+}
+
+function canonicalizeHost(rawHost: string): string | null {
+  const trimmed = rawHost.trim().toLowerCase().replace(/\.+$/, "");
+  if (!trimmed || /[/?#@\\\s]/.test(trimmed)) return null;
+  if (trimmed.startsWith("[")) {
+    if (!/^\[[^\]]+\]$/.test(trimmed)) return null;
+  } else if (trimmed.includes("]")) {
+    return null;
+  }
+  const bracketed = !trimmed.startsWith("[") && trimmed.includes(":") ? `[${trimmed}]` : trimmed;
+  try {
+    const parsed = new URL(`http://${bracketed}`);
+    if (parsed.username !== "" || parsed.password !== "" || parsed.port !== "") {
+      return null;
+    }
+    const canonical = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+    return canonical === "" ? null : canonical;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -79,7 +188,7 @@ function isPrivateIpv6(rawHost: string): boolean {
  * link-local, or cloud-metadata address that must be blocked for SSRF safety.
  */
 export function isPrivateOrLocalHost(rawHost: string): boolean {
-  const host = rawHost.trim().toLowerCase().replace(/\.+$/, "");
+  const host = canonicalizeHost(rawHost);
   if (!host) return true;
   if (
     host === "localhost" ||
@@ -110,12 +219,19 @@ export function isValidPublicHost(host: string): boolean {
   const trimmed = host.trim();
   if (!trimmed || trimmed.length > 255 || hasControlChars(trimmed)) return false;
   if (/[/?#@\\\s]/.test(trimmed)) return false;
-  if (isPrivateOrLocalHost(trimmed)) return false;
-  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-    return /^\[[0-9a-f:.]+\]$/i.test(trimmed);
+  if (trimmed.startsWith("[")) {
+    if (!/^\[[^\]]+\]$/.test(trimmed)) return false;
+  } else if (trimmed.includes(":") || trimmed.includes("]")) {
+    return false;
   }
-  if (parseIpv4(trimmed)) return true;
-  return HOSTNAME_RE.test(trimmed);
+  const canonical = canonicalizeHost(trimmed);
+  if (!canonical) return false;
+  if (isPrivateOrLocalHost(canonical)) return false;
+  if (canonical.startsWith("[") && canonical.endsWith("]")) {
+    return parseIpv6(canonical) !== null;
+  }
+  if (parseIpv4(canonical)) return true;
+  return HOSTNAME_RE.test(canonical);
 }
 
 export interface SafeUrlOptions {
@@ -166,6 +282,8 @@ export function isValidProxyUrl(raw: string, allowPrivateHost = false): boolean 
   }
   if (!PROXY_SCHEMES.has(parsed.protocol)) return false;
   if (!parsed.hostname) return false;
-  if (!allowPrivateHost && isPrivateOrLocalHost(parsed.hostname)) return false;
+  const canonicalHost = canonicalizeHost(parsed.hostname);
+  if (!canonicalHost) return false;
+  if (!allowPrivateHost && isPrivateOrLocalHost(canonicalHost)) return false;
   return true;
 }

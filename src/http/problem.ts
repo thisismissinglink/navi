@@ -2,7 +2,7 @@ import { NaviError, toProblemDetails } from "../navi-error.js";
 
 export const MAX_BODY_BYTES = 64 * 1024;
 
-const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
 
 export interface ReadJsonOptions {
   maxBytes?: number;
@@ -113,9 +113,36 @@ export async function readJson(
     }
   }
 
-  const text = await request.text();
-  if (TEXT_ENCODER.encode(text).byteLength > maxBytes) {
-    throw new NaviError("payload_too_large", "request body is too large", 413);
+  let text = "";
+  if (request.body !== null) {
+    const reader = request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new NaviError("payload_too_large", "request body is too large", 413);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    if (totalBytes > 0) {
+      const buffer = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        buffer.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      text = TEXT_DECODER.decode(buffer);
+    }
   }
   if (text.trim() === "") {
     return {};

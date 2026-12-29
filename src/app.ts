@@ -240,17 +240,30 @@ export function createApp(deps: AppDeps): NaviApp {
           port: existing.mail.port,
         };
         const shouldVerify = parseBooleanQuery(url, "verify", false);
+        const sinceDays = shouldVerify ? parseSinceDaysQuery(url) : 1;
         if (!shouldVerify || isHead) {
           return json(200, { mail: mailMeta });
         }
-        const sinceDays = parseSinceDaysQuery(url);
         const auth = JSON.parse(
           await decryptSecret(deps.key, existing.mail.authEnc, mailAad(existing.id)),
         ) as MailAuthSecret;
         const provider = createMailProvider({ ...mailMeta, auth }, deps.openSocket);
         const now = deps.now?.() ?? new Date();
         const since = new Date(now.getTime() - sinceDays * 24 * 60 * 60 * 1000);
-        const code = await provider.fetchLatestCode({ to: mailMeta.email, since });
+        let code: string | null;
+        try {
+          code = await provider.fetchLatestCode({ to: mailMeta.email, since });
+        } catch (error) {
+          if (error instanceof NaviError) throw error;
+          const errorName =
+            error && typeof error === "object" && "name" in error
+              ? (error as { name?: unknown }).name
+              : undefined;
+          if (errorName === "TimeoutError" || errorName === "AbortError") {
+            throw new NaviError("upstream_timeout", "upstream mail provider timed out", 504);
+          }
+          throw new NaviError("upstream_error", "upstream mail provider failed", 502);
+        }
         return json(200, {
           mail: mailMeta,
           verification: {

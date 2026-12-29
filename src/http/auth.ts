@@ -21,11 +21,12 @@ export type BearerAuthenticator = (request: Request) => Promise<boolean>;
  * Precomputes the expected SHA-256 digest once per app instance.
  */
 export function createBearerAuthenticator(adminToken: string): BearerAuthenticator {
-  if (adminToken.trim() === "") {
+  const normalizedToken = adminToken.trim();
+  if (normalizedToken === "") {
     return async () => false;
   }
 
-  const expectedDigestPromise = sha256(adminToken);
+  const expectedDigestPromise = sha256(normalizedToken);
 
   return async (request: Request): Promise<boolean> => {
     const header = request.headers.get("authorization");

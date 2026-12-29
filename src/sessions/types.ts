@@ -1,7 +1,8 @@
 import { NaviError } from "../navi-error.js";
+import { isValidProxyUrl } from "../net/url-guard.js";
 
 /** JSON shape stored in the versioned session pool. */
-export interface Session {
+export interface StoredSession {
   id: string;
   li_at: string;
   jsessionid: string;
@@ -11,7 +12,10 @@ export interface Session {
   user_agent?: string;
 }
 
-export interface SessionVersion {
+/** Alias preserved for backward compatibility. */
+export type Session = StoredSession;
+
+export interface SessionVersionMeta {
   version_id: number;
   session_id: string;
   valid: boolean;
@@ -20,6 +24,9 @@ export interface SessionVersion {
   invalidated_at: string | null;
 }
 
+/** Alias preserved for backward compatibility. */
+export type SessionVersion = SessionVersionMeta;
+
 export interface PublishResult {
   kept: number;
   rotated: number;
@@ -27,13 +34,12 @@ export interface PublishResult {
 }
 
 const ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
-const PROXY_SCHEMES = new Set(["http:", "https:", "socks5:", "socks5h:"]);
 
 function nonEmpty(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";
 }
 
-export function validateSessions(sessions: Session[]): void {
+export function validateSessions(sessions: StoredSession[]): void {
   if (sessions.length === 0) {
     throw new NaviError("empty_sessions", "at least one session is required", 400);
   }
@@ -54,39 +60,31 @@ export function validateSessions(sessions: Session[]): void {
       throw new NaviError("invalid_session", `${label}: duplicate id`, 400);
     }
     seen.add(id);
-    if (session.proxy) {
-      let url: URL;
-      try {
-        url = new URL(session.proxy);
-      } catch {
-        throw new NaviError("invalid_session", `${label}: invalid proxy url`, 400);
-      }
-      if (!PROXY_SCHEMES.has(url.protocol) || url.hostname === "") {
-        throw new NaviError("invalid_session", `${label}: invalid proxy url`, 400);
-      }
+    if (session.proxy && !isValidProxyUrl(session.proxy)) {
+      throw new NaviError("invalid_session", `${label}: invalid proxy url`, 400);
     }
   });
 }
 
 /** Normalizes a session into a stable key order for equality checks and storage. */
-export function canonicalSession(session: Session): Session {
-  const out: Session = {
+export function canonicalSession(session: StoredSession): StoredSession {
+  const out: StoredSession = {
     id: session.id.trim(),
     li_at: session.li_at.trim(),
     jsessionid: session.jsessionid.trim(),
   };
-  if (session.bcookie) out.bcookie = session.bcookie;
-  if (session.bscookie) out.bscookie = session.bscookie;
-  if (session.proxy) out.proxy = session.proxy;
-  if (session.user_agent) out.user_agent = session.user_agent;
+  if (nonEmpty(session.bcookie)) out.bcookie = session.bcookie.trim();
+  if (nonEmpty(session.bscookie)) out.bscookie = session.bscookie.trim();
+  if (nonEmpty(session.proxy)) out.proxy = session.proxy.trim();
+  if (nonEmpty(session.user_agent)) out.user_agent = session.user_agent.trim();
   return out;
 }
 
-export function sessionPayload(session: Session): string {
+export function sessionPayload(session: StoredSession): string {
   return JSON.stringify(canonicalSession(session));
 }
 
-export function normalizeStoredSession(raw: unknown, fallbackId: string): Session | null {
+export function normalizeStoredSession(raw: unknown, fallbackId: string): StoredSession | null {
   let obj: unknown = raw;
   if (typeof raw === "string") {
     try {
@@ -99,10 +97,14 @@ export function normalizeStoredSession(raw: unknown, fallbackId: string): Sessio
   const rec = obj as Record<string, unknown>;
   const id = nonEmpty(rec.id) ? rec.id.trim() : fallbackId.trim();
   if (!nonEmpty(id) || !nonEmpty(rec.li_at) || !nonEmpty(rec.jsessionid)) return null;
-  const session: Session = { id, li_at: rec.li_at.trim(), jsessionid: rec.jsessionid.trim() };
-  if (nonEmpty(rec.bcookie)) session.bcookie = rec.bcookie;
-  if (nonEmpty(rec.bscookie)) session.bscookie = rec.bscookie;
-  if (nonEmpty(rec.proxy)) session.proxy = rec.proxy;
-  if (nonEmpty(rec.user_agent)) session.user_agent = rec.user_agent;
+  const session: StoredSession = {
+    id,
+    li_at: rec.li_at.trim(),
+    jsessionid: rec.jsessionid.trim(),
+  };
+  if (nonEmpty(rec.bcookie)) session.bcookie = rec.bcookie.trim();
+  if (nonEmpty(rec.bscookie)) session.bscookie = rec.bscookie.trim();
+  if (nonEmpty(rec.proxy)) session.proxy = rec.proxy.trim();
+  if (nonEmpty(rec.user_agent)) session.user_agent = rec.user_agent.trim();
   return session;
 }

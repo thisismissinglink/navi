@@ -1,5 +1,7 @@
 import type {
   AccountRecord,
+  AccountRefreshUpdate,
+  AccountStatusCounts,
   CreateAccountInput,
   DisabledStateRecord,
   EncryptedAccountSecrets,
@@ -11,6 +13,8 @@ import type {
 
 export interface AccountStore {
   list(): Promise<AccountRecord[]>;
+  listEnabledIds(): Promise<number[]>;
+  getStatusCounts(nowIso: string): Promise<AccountStatusCounts>;
   get(id: number): Promise<AccountRecord | null>;
   create(
     input: CreateAccountInput,
@@ -25,14 +29,14 @@ export interface AccountStore {
     pending: PendingChallengeRecord | null,
     now: string,
   ): Promise<void>;
-  setCooldown(id: number, until: string | null, now: string): Promise<void>;
   setDisabledState(
     id: number,
     state: DisabledStateRecord | null,
     now: string,
   ): Promise<void>;
   acquireRefreshLock(id: number, lockUntil: string, now: string): Promise<boolean>;
-  releaseRefreshLock(id: number): Promise<void>;
+  releaseRefreshLock(id: number, lockUntil?: string): Promise<void>;
+  updateAfterRefresh(id: number, patch: AccountRefreshUpdate, now: string): Promise<void>;
   setMailCredentials(
     id: number,
     mail: Omit<MailCredentialsRecord, "updatedAt"> | null,

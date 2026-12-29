@@ -4,6 +4,8 @@ import { NaviError } from "../navi-error.js";
 import type { AccountStore } from "./store.js";
 import type {
   AccountRecord,
+  AccountRefreshUpdate,
+  AccountStatusCounts,
   CreateAccountInput,
   DisabledStateRecord,
   EncryptedAccountSecrets,
@@ -69,19 +71,34 @@ const SELECT_ACCOUNTS_SQL = `
   LEFT JOIN mail_credentials mc ON mc.account_id = a.id
 `;
 
-const UPSERT_LINKEDIN_CREDENTIALS_SQL = `
-  INSERT INTO linkedin_credentials (account_id, username, password_enc, totp_secret_enc, updated_at)
-  VALUES (?, ?, ?, ?, ?)
-  ON CONFLICT(account_id) DO UPDATE SET
-    username = excluded.username,
-    password_enc = excluded.password_enc,
-    totp_secret_enc = excluded.totp_secret_enc,
-    updated_at = excluded.updated_at
+interface StatusCountsRow {
+  total: number;
+  enabled: number;
+  with_totp: number;
+  with_mail: number;
+  pending_challenges: number;
+  disabled: number;
+  in_cooldown: number;
+}
+
+const SELECT_STATUS_COUNTS_SQL = `
+  SELECT
+    COUNT(*) AS total,
+    COALESCE(SUM(CASE WHEN a.enabled = 1 THEN 1 ELSE 0 END), 0) AS enabled,
+    COALESCE(SUM(CASE WHEN COALESCE(CASE WHEN lc.account_id IS NOT NULL THEN lc.totp_secret_enc ELSE a.totp_secret_enc END, '') != '' THEN 1 ELSE 0 END), 0) AS with_totp,
+    COALESCE(SUM(CASE WHEN mc.account_id IS NOT NULL THEN 1 ELSE 0 END), 0) AS with_mail,
+    COALESCE(SUM(CASE WHEN a.pending_challenge_enc IS NOT NULL AND a.pending_challenge_enc != '' AND (a.pending_challenge_expires_at IS NULL OR a.pending_challenge_expires_at > ?) THEN 1 ELSE 0 END), 0) AS pending_challenges,
+    COALESCE(SUM(CASE WHEN a.disabled_reason IS NOT NULL AND a.disabled_reason != '' THEN 1 ELSE 0 END), 0) AS disabled,
+    COALESCE(SUM(CASE WHEN COALESCE(a.next_eval_at, a.cooldown_until) IS NOT NULL AND COALESCE(a.next_eval_at, a.cooldown_until) > ? THEN 1 ELSE 0 END), 0) AS in_cooldown
+  FROM accounts a
+  LEFT JOIN linkedin_credentials lc ON lc.account_id = a.id
+  LEFT JOIN mail_credentials mc ON mc.account_id = a.id
 `;
 
 const UPSERT_MAIL_CREDENTIALS_SQL = `
   INSERT INTO mail_credentials (account_id, provider, email, host, port, auth_enc, updated_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?)
+  SELECT ?, ?, ?, ?, ?, ?, ?
+   WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ?)
   ON CONFLICT(account_id) DO UPDATE SET
     provider = excluded.provider,
     email = excluded.email,
@@ -90,6 +107,10 @@ const UPSERT_MAIL_CREDENTIALS_SQL = `
     auth_enc = excluded.auth_enc,
     updated_at = excluded.updated_at
 `;
+
+function isUniqueConstraintError(error: unknown): boolean {
+  return /unique constraint failed/i.test(String(error));
+}
 
 function fromRow(row: AccountRow): AccountRecord {
   const mail: MailCredentialsRecord | undefined =
@@ -148,7 +169,7 @@ function mailWriteStatement(
   }
   return db
     .prepare(UPSERT_MAIL_CREDENTIALS_SQL)
-    .bind(id, mail.provider, mail.email, mail.host, mail.port, mail.authEnc, now);
+    .bind(id, mail.provider, mail.email, mail.host, mail.port, mail.authEnc, now, id);
 }
 
 export class SqlAccountStore implements AccountStore {
@@ -162,6 +183,37 @@ export class SqlAccountStore implements AccountStore {
       return (result.results ?? []).map(fromRow);
     } catch {
       throw new NaviError("account_store_error", "could not list accounts", 500);
+    }
+  }
+
+  async listEnabledIds(): Promise<number[]> {
+    try {
+      const result = await this.db
+        .prepare("SELECT id FROM accounts WHERE enabled = 1 ORDER BY id ASC")
+        .all<{ id: number }>();
+      return (result.results ?? []).map((row) => Number(row.id));
+    } catch {
+      throw new NaviError("account_store_error", "could not list enabled accounts", 500);
+    }
+  }
+
+  async getStatusCounts(nowIso: string): Promise<AccountStatusCounts> {
+    try {
+      const row = await this.db
+        .prepare(SELECT_STATUS_COUNTS_SQL)
+        .bind(nowIso, nowIso)
+        .first<StatusCountsRow>();
+      return {
+        total: Number(row?.total ?? 0),
+        enabled: Number(row?.enabled ?? 0),
+        with_totp: Number(row?.with_totp ?? 0),
+        with_mail: Number(row?.with_mail ?? 0),
+        pending_challenges: Number(row?.pending_challenges ?? 0),
+        disabled: Number(row?.disabled ?? 0),
+        in_cooldown: Number(row?.in_cooldown ?? 0),
+      };
+    } catch {
+      throw new NaviError("account_store_error", "could not count account statuses", 500);
     }
   }
 
@@ -208,7 +260,7 @@ export class SqlAccountStore implements AccountStore {
       id = rawId;
     } catch (error) {
       if (error instanceof NaviError) throw error;
-      if (/unique|constraint/i.test(String(error))) {
+      if (isUniqueConstraintError(error)) {
         throw new NaviError(
           "duplicate_account",
           "an account with that username already exists",
@@ -257,7 +309,7 @@ export class SqlAccountStore implements AccountStore {
     } catch (error) {
       await this.db.prepare("DELETE FROM accounts WHERE id = ?").bind(id).run().catch(() => {});
       if (error instanceof NaviError) throw error;
-      if (/unique|constraint/i.test(String(error))) {
+      if (isUniqueConstraintError(error)) {
         throw new NaviError(
           "duplicate_account",
           "an account with that username already exists",
@@ -273,18 +325,19 @@ export class SqlAccountStore implements AccountStore {
     patch: UpdateAccountPatch,
     now: string,
   ): Promise<AccountRecord | null> {
-    const existing = await this.get(id);
-    if (existing === null) return null;
-
     const sets: string[] = ["updated_at = ?"];
     const values: unknown[] = [now];
+    const lcConflictSets: string[] = [];
+
     if (patch.username !== undefined) {
       sets.push("username = ?");
       values.push(patch.username);
+      lcConflictSets.push("username = excluded.username");
     }
     if (patch.passwordEnc !== undefined) {
       sets.push("password_enc = ?");
       values.push(patch.passwordEnc);
+      lcConflictSets.push("password_enc = excluded.password_enc");
     }
     if (patch.proxy !== undefined) {
       sets.push("proxy = ?");
@@ -301,6 +354,7 @@ export class SqlAccountStore implements AccountStore {
     if (patch.totpSecretEnc !== undefined) {
       sets.push("totp_secret_enc = ?");
       values.push(patch.totpSecretEnc);
+      lcConflictSets.push("totp_secret_enc = excluded.totp_secret_enc");
     }
     values.push(id);
 
@@ -308,23 +362,19 @@ export class SqlAccountStore implements AccountStore {
       this.db.prepare(`UPDATE accounts SET ${sets.join(", ")} WHERE id = ?`).bind(...values),
     ];
 
-    if (
-      patch.username !== undefined ||
-      patch.passwordEnc !== undefined ||
-      patch.totpSecretEnc !== undefined
-    ) {
+    if (lcConflictSets.length > 0) {
+      lcConflictSets.push("updated_at = excluded.updated_at");
       statements.push(
         this.db
-          .prepare(UPSERT_LINKEDIN_CREDENTIALS_SQL)
-          .bind(
-            id,
-            patch.username ?? existing.username,
-            patch.passwordEnc ?? existing.passwordEnc,
-            patch.totpSecretEnc !== undefined
-              ? patch.totpSecretEnc
-              : (existing.totpSecretEnc ?? null),
-            now,
-          ),
+          .prepare(
+            `INSERT INTO linkedin_credentials
+               (account_id, username, password_enc, totp_secret_enc, updated_at)
+             SELECT id, username, password_enc, totp_secret_enc, ?
+               FROM accounts
+              WHERE id = ?
+             ON CONFLICT(account_id) DO UPDATE SET ${lcConflictSets.join(", ")}`,
+          )
+          .bind(now, id),
       );
     }
 
@@ -333,9 +383,10 @@ export class SqlAccountStore implements AccountStore {
     }
 
     try {
-      await this.db.batch(statements);
+      const results = await this.db.batch<{ meta?: { changes?: number } }>(statements);
+      if ((results[0]?.meta?.changes ?? 0) === 0) return null;
     } catch (error) {
-      if (/unique|constraint/i.test(String(error))) {
+      if (isUniqueConstraintError(error)) {
         throw new NaviError("duplicate_account", "an account with that username already exists", 409);
       }
       throw new NaviError("account_store_error", "could not update the account", 500);
@@ -403,19 +454,6 @@ export class SqlAccountStore implements AccountStore {
     }
   }
 
-  async setCooldown(id: number, until: string | null, now: string): Promise<void> {
-    try {
-      await this.db
-        .prepare(
-          "UPDATE accounts SET cooldown_until = ?, next_eval_at = ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(until, until, now, id)
-        .run();
-    } catch {
-      throw new NaviError("account_store_error", "could not store the account cooldown", 500);
-    }
-  }
-
   async setDisabledState(
     id: number,
     state: DisabledStateRecord | null,
@@ -461,14 +499,88 @@ export class SqlAccountStore implements AccountStore {
     }
   }
 
-  async releaseRefreshLock(id: number): Promise<void> {
+  async releaseRefreshLock(id: number, lockUntil?: string): Promise<void> {
     try {
-      await this.db
-        .prepare("UPDATE accounts SET refresh_lock_until = NULL WHERE id = ?")
-        .bind(id)
-        .run();
+      if (lockUntil !== undefined) {
+        await this.db
+          .prepare("UPDATE accounts SET refresh_lock_until = NULL WHERE id = ? AND refresh_lock_until = ?")
+          .bind(id, lockUntil)
+          .run();
+      } else {
+        await this.db
+          .prepare("UPDATE accounts SET refresh_lock_until = NULL WHERE id = ?")
+          .bind(id)
+          .run();
+      }
     } catch {
       // Lock expires automatically on TTL if release fails.
+    }
+  }
+
+  async updateAfterRefresh(
+    id: number,
+    patch: AccountRefreshUpdate,
+    now: string,
+  ): Promise<void> {
+    const sets: string[] = ["updated_at = ?"];
+    const values: unknown[] = [now];
+
+    if (patch.lastRefreshAt !== undefined) {
+      sets.push("last_refresh_at = ?");
+      values.push(patch.lastRefreshAt);
+    }
+    if (patch.lastError !== undefined) {
+      sets.push("last_error = ?");
+      values.push(patch.lastError);
+    }
+    if (patch.pendingChallenge !== undefined) {
+      if (patch.pendingChallenge === null) {
+        sets.push(
+          "pending_challenge_enc = NULL",
+          "pending_challenge_type = NULL",
+          "pending_challenge_expires_at = NULL",
+        );
+      } else {
+        sets.push(
+          "pending_challenge_enc = ?",
+          "pending_challenge_type = ?",
+          "pending_challenge_expires_at = ?",
+        );
+        values.push(
+          patch.pendingChallenge.encrypted,
+          patch.pendingChallenge.type,
+          patch.pendingChallenge.expiresAt,
+        );
+      }
+    }
+    if (patch.disabledState !== undefined) {
+      if (patch.disabledState === null) {
+        sets.push("disabled_reason = NULL", "next_eval_at = NULL", "cooldown_until = NULL");
+      } else {
+        sets.push("disabled_reason = ?", "next_eval_at = ?", "cooldown_until = ?");
+        values.push(
+          patch.disabledState.reason,
+          patch.disabledState.nextEvalAt,
+          patch.disabledState.nextEvalAt,
+        );
+      }
+    }
+    if (patch.releaseLockUntil !== undefined) {
+      sets.push(
+        "refresh_lock_until = CASE WHEN refresh_lock_until = ? THEN NULL ELSE refresh_lock_until END",
+      );
+      values.push(patch.releaseLockUntil);
+    }
+
+    values.push(id);
+
+    try {
+      await this.db
+        .prepare(`UPDATE accounts SET ${sets.join(", ")} WHERE id = ?`)
+        .bind(...values)
+        .run();
+    } catch {
+      throw new NaviError("account_store_error", "could not update account refresh state", 500);
     }
   }
 

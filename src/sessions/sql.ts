@@ -1,6 +1,7 @@
 import type { SqlDatabaseLike } from "../db/types.js";
 import { NaviError } from "../navi-error.js";
-import type { PublishResult, Session, SessionVersion } from "./types.js";
+import type { SessionStore } from "./store.js";
+import type { PublishResult, SessionVersionMeta, StoredSession } from "./types.js";
 import {
   canonicalSession,
   normalizeStoredSession,
@@ -8,10 +9,14 @@ import {
   validateSessions,
 } from "./types.js";
 
-interface LatestRow {
+interface LatestFullRow {
   version_id: number;
   payload: string | null;
   valid: number;
+}
+
+interface LatestMetaRow extends VersionRow {
+  has_payload: number;
 }
 
 interface VersionRow {
@@ -23,25 +28,36 @@ interface VersionRow {
   invalidated_at: string | null;
 }
 
+function toVersionMeta(row: VersionRow): SessionVersionMeta {
+  return {
+    version_id: Number(row.version_id),
+    session_id: row.session_id,
+    valid: row.valid === 1,
+    imported_at: row.imported_at,
+    last_seen_at: row.last_seen_at,
+    invalidated_at: row.invalidated_at,
+  };
+}
+
 /**
  * Versioned session store shared with link:
  * - identical payload -> only last_seen_at moves;
  * - changed payload -> old valid version is invalidated and a new one is inserted;
  * - a manually disabled session stays disabled through its next version.
  */
-export class SqlSessionStore {
+export class SqlSessionStore implements SessionStore {
   constructor(
     private readonly db: SqlDatabaseLike,
     private readonly now: () => string = () => new Date().toISOString(),
   ) {}
 
-  async publish(sessions: Session[]): Promise<PublishResult> {
+  async publish(sessions: StoredSession[]): Promise<PublishResult> {
     validateSessions(sessions);
     const result: PublishResult = { kept: 0, rotated: 0, inserted: 0 };
     for (const session of sessions) {
       const id = session.id.trim();
       const payload = sessionPayload(session);
-      const existing = await this.latest(id);
+      const existing = await this.latestFull(id);
 
       if (existing) {
         const stored = normalizeStoredSession(existing.payload, id);
@@ -65,9 +81,9 @@ export class SqlSessionStore {
           statements.push(
             this.db
               .prepare(
-                "UPDATE session_versions SET valid = 0, invalidated_at = ? WHERE version_id = ?",
+                "UPDATE session_versions SET valid = 0, invalidated_at = ? WHERE session_id = ? AND valid = 1",
               )
-              .bind(now, existing.version_id),
+              .bind(now, id),
           );
         }
         statements.push(
@@ -107,7 +123,7 @@ export class SqlSessionStore {
     return result;
   }
 
-  async list(valid: boolean): Promise<SessionVersion[]> {
+  async list(onlyValid = true): Promise<SessionVersionMeta[]> {
     try {
       const result = await this.db
         .prepare(
@@ -116,61 +132,45 @@ export class SqlSessionStore {
             WHERE valid = ?
             ORDER BY imported_at DESC, version_id DESC`,
         )
-        .bind(valid ? 1 : 0)
+        .bind(onlyValid ? 1 : 0)
         .all<VersionRow>();
-      return (result.results ?? []).map((row) => ({
-        version_id: Number(row.version_id),
-        session_id: row.session_id,
-        valid: row.valid === 1,
-        imported_at: row.imported_at,
-        last_seen_at: row.last_seen_at,
-        invalidated_at: row.invalidated_at,
-      }));
+      return (result.results ?? []).map(toVersionMeta);
     } catch {
       throw new NaviError("session_store_error", "could not list sessions", 500);
     }
   }
 
-  /** Returns the latest stored session only when it is currently valid. */
-  async getLatest(sessionId: string): Promise<Session | null> {
-    const latest = await this.latest(sessionId.trim(), "version_id, payload, valid");
-    if (!latest || latest.valid !== 1 || latest.payload === null) return null;
-    return normalizeStoredSession(latest.payload, sessionId.trim());
-  }
-
-  /** Returns metadata for the latest version of a session (never includes payload). */
-  async getLatestMeta(sessionId: string): Promise<SessionVersion | null> {
+  async countValid(): Promise<number> {
     try {
       const row = await this.db
-        .prepare(
-          `SELECT version_id, session_id, valid, imported_at, last_seen_at, invalidated_at
-             FROM session_versions
-            WHERE session_id = ?
-            ORDER BY version_id DESC
-            LIMIT 1`,
-        )
-        .bind(sessionId.trim())
-        .first<VersionRow>();
-      if (!row) return null;
-      return {
-        version_id: Number(row.version_id),
-        session_id: row.session_id,
-        valid: row.valid === 1,
-        imported_at: row.imported_at,
-        last_seen_at: row.last_seen_at,
-        invalidated_at: row.invalidated_at,
-      };
+        .prepare("SELECT COUNT(*) AS count FROM session_versions WHERE valid = 1")
+        .first<{ count: number }>();
+      return Number(row?.count ?? 0);
     } catch {
-      throw new NaviError("session_store_error", "could not read the session store", 500);
+      throw new NaviError("session_store_error", "could not count valid sessions", 500);
     }
   }
 
-  async setValid(sessionId: string, valid: boolean): Promise<void> {
+  /** Returns the latest stored session only when it is currently valid. */
+  async getValid(sessionId: string): Promise<StoredSession | null> {
     const id = sessionId.trim();
-    const latest = await this.latest(id, "version_id, payload");
+    const latest = await this.latestFull(id);
+    if (!latest || latest.valid !== 1 || latest.payload === null) return null;
+    return normalizeStoredSession(latest.payload, id);
+  }
+
+  /** Returns metadata for the latest version of a session (never includes payload). */
+  async getLatestMeta(sessionId: string): Promise<SessionVersionMeta | null> {
+    const row = await this.latestMeta(sessionId.trim());
+    return row ? toVersionMeta(row) : null;
+  }
+
+  async setValid(sessionId: string, valid: boolean): Promise<SessionVersionMeta> {
+    const id = sessionId.trim();
+    const latest = await this.latestMeta(id);
     if (!latest) throw new NaviError("session_not_found", "session not found", 404);
-    if (valid && latest.payload === null) {
-      throw new NaviError("session_not_found", "latest session version has no payload", 409);
+    if (valid && latest.has_payload !== 1) {
+      throw new NaviError("session_no_payload", "latest session version has no payload", 409);
     }
 
     const now = this.now();
@@ -198,23 +198,47 @@ export class SqlSessionStore {
     } catch {
       throw new NaviError("session_store_error", "could not update the session store", 500);
     }
+
+    return {
+      version_id: Number(latest.version_id),
+      session_id: latest.session_id,
+      valid,
+      imported_at: latest.imported_at,
+      last_seen_at: latest.last_seen_at,
+      invalidated_at: valid ? null : latest.valid === 1 ? now : latest.invalidated_at,
+    };
   }
 
-  private async latest(
-    sessionId: string,
-    columns = "version_id, payload, valid",
-  ): Promise<LatestRow | null> {
+  private async latestMeta(sessionId: string): Promise<LatestMetaRow | null> {
     try {
       return await this.db
         .prepare(
-          `SELECT ${columns}
+          `SELECT version_id, session_id, valid, imported_at, last_seen_at, invalidated_at,
+                  (payload IS NOT NULL) AS has_payload
              FROM session_versions
             WHERE session_id = ?
             ORDER BY version_id DESC
             LIMIT 1`,
         )
         .bind(sessionId)
-        .first<LatestRow>();
+        .first<LatestMetaRow>();
+    } catch {
+      throw new NaviError("session_store_error", "could not read the session store", 500);
+    }
+  }
+
+  private async latestFull(sessionId: string): Promise<LatestFullRow | null> {
+    try {
+      return await this.db
+        .prepare(
+          `SELECT version_id, payload, valid
+             FROM session_versions
+            WHERE session_id = ?
+            ORDER BY version_id DESC
+            LIMIT 1`,
+        )
+        .bind(sessionId)
+        .first<LatestFullRow>();
     } catch {
       throw new NaviError("session_store_error", "could not read the session store", 500);
     }
